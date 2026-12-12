@@ -2,6 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
   "id": "war-room",
+  "publisher": "zaneway",
   "name": "Orca War Room",
   "version": "0.1.0",
   "description": "Dynamic multi-bot war room: visual orchestration graph, human-in-the-loop controls, token-saving file-handoff playbooks, and multi-dimensional token usage telemetry.",
