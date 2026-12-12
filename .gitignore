@@ -1,0 +1,42 @@
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+Desktop.ini
+
+# Synology Drive / NAS metadata
+@eaDir/
+#recycle/
+.SynologyWorkingDirectory
+
+# Node.js / logs
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+*.log
+coverage/
+dist/
+build/
+
+# IDE / Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local env, secrets & scratch files
+.env
+.env.*
+*.local
+*.tmp
+*.bak
+text.txt
+
+# Local Orca runtime & task artifacts
+.orca/
+.war-room/

@@ -1,0 +1,16 @@
+{
+  "name": "orca-war-room-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Orca War Room plugin: dynamic multi-bot orchestration visualization, token-saving collaboration playbooks, and token usage telemetry.",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "validate": "orca plugin validate .",
+    "check": "orca plugin check .",
+    "dev:load": "orca plugin dev load ."
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

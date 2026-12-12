@@ -1,0 +1,50 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "war-room",
+  "name": "Orca War Room",
+  "version": "0.1.0",
+  "description": "Dynamic multi-bot war room: visual orchestration graph, human-in-the-loop controls, token-saving file-handoff playbooks, and multi-dimensional token usage telemetry.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "pluginApi": 1,
+  "execution": "trusted-worker",
+  "main": "src/worker/index.mjs",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "history:read" },
+    { "kind": "storage:own" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "war-room",
+        "title": "War Room",
+        "entry": "panel/index.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "refresh-war-room",
+        "title": "War Room: Refresh State & Token Usage"
+      },
+      {
+        "id": "init-task-artifacts",
+        "title": "War Room: Initialize Task Artifact Directory"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.created" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "war-room-status",
+        "text": "War Room"
+      }
+    ]
+  }
+}

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Orca War Room</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar">
+        <div class="topbar-brand">
+          <span class="brand-dot"></span>
+          <h1>War Room</h1>
+          <span id="cli-badge" class="pill pill-muted">加载中…</span>
+        </div>
+        <div class="triage-strip" id="triage-strip">
+          <button class="triage-chip chip-danger" data-jump="waiting">
+            <span class="chip-label">等我处理</span>
+            <strong id="count-waiting">0</strong>
+          </button>
+          <button class="triage-chip chip-running" data-jump="running">
+            <span class="chip-label">在跑队伍</span>
+            <strong id="count-running">0</strong>
+          </button>
+          <button class="triage-chip chip-ready" data-jump="ready">
+            <span class="chip-label">任务就绪</span>
+            <strong id="count-ready">0</strong>
+          </button>
+          <button class="triage-chip chip-token" data-tab="usage">
+            <span class="chip-label">Token 统计</span>
+            <strong id="count-tokens">0</strong>
+            <span id="usage-updated-mini" class="chip-sub">--:--</span>
+          </button>
+        </div>
+        <div class="topbar-actions row-inline">
+          <button id="btn-toggle-planner" class="btn btn-xs">+ 新建动态任务</button>
+          <button id="btn-refresh" class="btn btn-secondary btn-xs">刷新</button>
+        </div>
+      </header>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="board" role="tab">战情图</button>
+        <button class="tab" data-tab="artifacts" role="tab">产物与决策</button>
+        <button class="tab" data-tab="usage" role="tab">Token 统计</button>
+        <button class="tab" data-tab="policy" role="tab">动态角色与省 Token 策略</button>
+      </nav>
+
+      <div id="toast-bar" class="toast hidden"></div>
+
+      <main class="main-content">
+        <section id="view-board" class="view active"></section>
+        <section id="view-artifacts" class="view"></section>
+        <section id="view-usage" class="view"></section>
+        <section id="view-policy" class="view"></section>
+      </main>
+    </div>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>
