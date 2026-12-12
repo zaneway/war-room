@@ -22,6 +22,8 @@ import path from 'node:path'
 
 const HOUR_MS = 3600 * 1000
 const DAY_MS = 24 * HOUR_MS
+const MAX_LOG_FILE_BYTES = 32 * 1024 * 1024
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve))
 
 export function getDefaultLogRoots(homeDir = os.homedir()) {
   return [
@@ -152,18 +154,31 @@ export async function parseJsonlSessionFile(filePath, agentId, fallbackMtimeMs =
   const parseLimitBucket = (b) => {
     if (!b || typeof b !== 'object') return null
     const resetsAtMs = normalizeResetMs(b.resets_at ?? b.resetsAt ?? b.reset_at ?? b.resetAt)
-    const rawPct = b.used_percent ?? b.usedPercent
-    const usedPercent =
-      rawPct != null && Number.isFinite(Number(rawPct))
-        ? Math.max(0, Math.min(100, Math.round(Number(rawPct))))
+    const rawUsed = b.used_percent ?? b.usedPercent
+    const rawRem = b.remaining_percent ?? b.remainingPercent
+    let usedPercent =
+      rawUsed != null && Number.isFinite(Number(rawUsed))
+        ? Math.max(0, Math.min(100, Math.round(Number(rawUsed))))
         : null
+    let remainingPercent =
+      rawRem != null && Number.isFinite(Number(rawRem))
+        ? Math.max(0, Math.min(100, Math.round(Number(rawRem))))
+        : null
+    if (remainingPercent == null && usedPercent != null) {
+      remainingPercent = Math.max(0, Math.min(100, 100 - usedPercent))
+    } else if (usedPercent == null && remainingPercent != null) {
+      usedPercent = Math.max(0, Math.min(100, 100 - remainingPercent))
+    }
     const windowMinutes = Number(b.window_minutes ?? b.windowMinutes) || null
-    if (!resetsAtMs && usedPercent == null) return null
-    return { resetsAtMs, usedPercent, windowMinutes }
+    if (!resetsAtMs && usedPercent == null && remainingPercent == null) return null
+    return { resetsAtMs, usedPercent, remainingPercent, windowMinutes }
   }
 
-  for (const line of lines) {
-    const trimmed = line.trim()
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i > 0 && (i & 0x1ff) === 0) {
+      await yieldToEventLoop()
+    }
+    const trimmed = lines[i].trim()
     if (!trimmed || trimmed[0] !== '{') continue
 
     let record
@@ -324,7 +339,12 @@ export class TokenUsageCollector {
       scannedAgents.add(root.agentId)
       const jsonlFiles = await findJsonlFiles(root.dir, 5)
 
+      let processedCount = 0
       for (const filePath of jsonlFiles) {
+        processedCount += 1
+        if ((processedCount & 0x7) === 0) {
+          await yieldToEventLoop()
+        }
         let info
         try {
           info = await stat(filePath)
@@ -332,6 +352,7 @@ export class TokenUsageCollector {
           continue
         }
         if (scanCutoffMs && info.mtimeMs < scanCutoffMs) continue
+        if (info.size > MAX_LOG_FILE_BYTES) continue
 
         const cached = this.fileCache.get(filePath)
         if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
@@ -666,8 +687,10 @@ export class TokenUsageCollector {
     const byAgent = Array.from(byAgentMap.values())
       .map((a) => {
         const rl = a.rateLimits
-        const official5hMs = rl?.primary?.resetsAtMs && rl.primary.resetsAtMs > nowMs ? rl.primary.resetsAtMs : null
-        const official7dMs = rl?.secondary?.resetsAtMs && rl.secondary.resetsAtMs > nowMs ? rl.secondary.resetsAtMs : null
+        const official5hActive = Boolean(rl?.primary?.resetsAtMs && rl.primary.resetsAtMs > nowMs)
+        const official7dActive = Boolean(rl?.secondary?.resetsAtMs && rl.secondary.resetsAtMs > nowMs)
+        const official5hMs = official5hActive ? rl.primary.resetsAtMs : null
+        const official7dMs = official7dActive ? rl.secondary.resetsAtMs : null
         const rolling5hMs = a.tokens5h > 0 && a.earliest5hMs ? a.earliest5hMs + 5 * HOUR_MS : null
         const rolling7dMs = a.tokens7d > 0 && a.earliest7dMs ? a.earliest7dMs + 7 * DAY_MS : null
 
@@ -675,6 +698,30 @@ export class TokenUsageCollector {
         const reset5hSource = official5hMs ? 'official' : rolling5hMs ? 'rolling' : null
         const reset7dMs = official7dMs || rolling7dMs
         const reset7dSource = official7dMs ? 'official' : rolling7dMs ? 'rolling' : null
+
+        let usedPercent5h = official5hActive && rl?.primary?.usedPercent != null ? rl.primary.usedPercent : null
+        let remainingPercent5h =
+          official5hActive && rl?.primary?.remainingPercent != null
+            ? rl.primary.remainingPercent
+            : usedPercent5h != null
+              ? Math.max(0, Math.min(100, 100 - usedPercent5h))
+              : null
+        if (remainingPercent5h == null && rl?.primary && !official5hActive && a.tokens5h === 0) {
+          usedPercent5h = 0
+          remainingPercent5h = 100
+        }
+
+        let usedPercent7d = official7dActive && rl?.secondary?.usedPercent != null ? rl.secondary.usedPercent : null
+        let remainingPercent7d =
+          official7dActive && rl?.secondary?.remainingPercent != null
+            ? rl.secondary.remainingPercent
+            : usedPercent7d != null
+              ? Math.max(0, Math.min(100, 100 - usedPercent7d))
+              : null
+        if (remainingPercent7d == null && rl?.secondary && !official7dActive && a.tokens7d === 0) {
+          usedPercent7d = 0
+          remainingPercent7d = 100
+        }
 
         return {
           agentId: a.agentId,
@@ -687,7 +734,8 @@ export class TokenUsageCollector {
           cacheRead5h: a.cacheRead5h,
           turns5h: a.turns5h,
           sessionCount5h: a.sessions5h.size,
-          usedPercent5h: official5hMs && rl?.primary?.usedPercent != null ? rl.primary.usedPercent : null,
+          usedPercent5h,
+          remainingPercent5h,
           reset5hAt: reset5hMs ? new Date(reset5hMs).toISOString() : null,
           reset5hSource,
           tokens7d: a.tokens7d,
@@ -696,7 +744,8 @@ export class TokenUsageCollector {
           cacheRead7d: a.cacheRead7d,
           turns7d: a.turns7d,
           sessionCount7d: a.sessions7d.size,
-          usedPercent7d: official7dMs && rl?.secondary?.usedPercent != null ? rl.secondary.usedPercent : null,
+          usedPercent7d,
+          remainingPercent7d,
           reset7dAt: reset7dMs ? new Date(reset7dMs).toISOString() : null,
           reset7dSource,
           windowTokens: a.windowTokens,
@@ -721,6 +770,35 @@ export class TokenUsageCollector {
         if (b.tokens7d !== a.tokens7d) return b.tokens7d - a.tokens7d
         return a.name.localeCompare(b.name)
       })
+
+    // Attach owning Token-Plan Agent's 5h/7d remaining quota to each model in overviewModels
+    const quotaByModel = new Map()
+    for (const ag of byAgent) {
+      if (ag.remainingPercent5h == null && ag.remainingPercent7d == null) continue
+      const quota = {
+        agentId: ag.agentId,
+        agentName: ag.name,
+        planType: ag.planType,
+        remainingPercent5h: ag.remainingPercent5h,
+        usedPercent5h: ag.usedPercent5h,
+        reset5hAt: ag.reset5hAt,
+        reset5hSource: ag.reset5hSource,
+        remainingPercent7d: ag.remainingPercent7d,
+        usedPercent7d: ag.usedPercent7d,
+        reset7dAt: ag.reset7dAt,
+        reset7dSource: ag.reset7dSource
+      }
+      for (const m of [...(ag.models ?? []), ...(ag.models7d ?? [])]) {
+        if (!quotaByModel.has(m.model)) {
+          quotaByModel.set(m.model, quota)
+        }
+      }
+    }
+    for (const m of overviewModels) {
+      if (quotaByModel.has(m.model)) {
+        m.planQuota = quotaByModel.get(m.model)
+      }
+    }
 
     const byBot = Array.from(byBotMap.values())
       .map((b) => ({

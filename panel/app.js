@@ -62,7 +62,9 @@ async function callWorker(name, input = {}) {
   if (!orca?.host?.call) {
     throw new Error('window.orca unavailable (open inside Orca desktop app)')
   }
-  const res = await orca.host.call('plugin.request', { name, input })
+  // Strip undefined properties so Orca's strict JSON schema validator for plugin.request never rejects input
+  const cleanInput = input && typeof input === 'object' ? JSON.parse(JSON.stringify(input)) : {}
+  const res = await orca.host.call('plugin.request', { name, input: cleanInput })
   return res?.output ?? res
 }
 
@@ -106,6 +108,13 @@ function formatRelativeTime(ts) {
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`
   if (diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)} 天前`
   return new Date(ms).toLocaleDateString()
+}
+
+function getRemainingTone(remPct) {
+  if (remPct == null) return { text: '', bar: '' }
+  if (remPct <= 15) return { text: 'rem-danger', bar: 'bar-rem-danger' }
+  if (remPct <= 40) return { text: 'rem-warn', bar: 'bar-rem-warn' }
+  return { text: 'rem-ok', bar: 'bar-rem-ok' }
 }
 
 function formatQuotaResetHtml(resetAtIso, source, period = '5h') {
@@ -190,11 +199,29 @@ function getAvatarGlyph(name) {
   return base.slice(0, 2).toUpperCase()
 }
 
+function isBlockedStatus(status) {
+  const st = String(status ?? '').toLowerCase()
+  return [
+    'blocked',
+    'waiting',
+    'needs_input',
+    'needs_decision',
+    'paused',
+    'suspended',
+    'rate_limited',
+    'quota_exceeded',
+    'limit_reached',
+    'exhausted',
+    'error',
+    'failed'
+  ].includes(st)
+}
+
 function getStatusDotClass(status, unread) {
   const st = String(status ?? '').toLowerCase()
-  if (st === 'blocked' || st === 'waiting' || st === 'needs_input') return 'dot-blocked'
-  if (st === 'running' || st === 'working' || st === 'generating' || st === 'active') return 'dot-running'
+  if (isBlockedStatus(st)) return 'dot-blocked'
   if (unread) return 'dot-unread'
+  if (st === 'running' || st === 'working' || st === 'generating' || st === 'active') return 'dot-running'
   if (st === 'ready' || st === 'done' || st === 'completed') return 'dot-ready'
   return ''
 }
@@ -997,32 +1024,47 @@ function defaultSelectedRolesForComplexity(roles, complexity) {
     .map((r) => r.id)
 }
 
+let snapshotInFlight = null
+let pendingForceUsage = false
+
 async function refreshSnapshot({ forceUsage = false } = {}) {
+  if (snapshotInFlight) {
+    if (forceUsage) pendingForceUsage = true
+    return snapshotInFlight
+  }
   state.loading = true
   state.error = null
   renderTopbar()
-  try {
-    state.snapshot = await callWorker('warroom.getSnapshot', {
-      window: state.usageWindow,
-      forceUsage
-    })
-    if (!state.artifactWorkspacePath && state.snapshot?.workspaces?.length > 0) {
-      const firstLocal = state.snapshot.workspaces.find((w) => w.path)
-      if (firstLocal?.path) {
-        state.artifactWorkspacePath = firstLocal.path
+  snapshotInFlight = (async () => {
+    try {
+      state.snapshot = await callWorker('warroom.getSnapshot', {
+        window: state.usageWindow,
+        forceUsage
+      })
+      if (!state.artifactWorkspacePath && state.snapshot?.workspaces?.length > 0) {
+        const firstLocal = state.snapshot.workspaces.find((w) => w.path)
+        if (firstLocal?.path) {
+          state.artifactWorkspacePath = firstLocal.path
+        }
+      }
+      if (state.plannerSelectedRoleIds === null && state.snapshot?.roles) {
+        state.plannerSelectedRoleIds = new Set(
+          defaultSelectedRolesForComplexity(state.snapshot.roles, state.plannerComplexity)
+        )
+      }
+    } catch (err) {
+      state.error = err?.message || String(err)
+    } finally {
+      state.loading = false
+      snapshotInFlight = null
+      renderAll()
+      if (pendingForceUsage) {
+        pendingForceUsage = false
+        void refreshSnapshot({ forceUsage: true })
       }
     }
-    if (state.plannerSelectedRoleIds === null && state.snapshot?.roles) {
-      state.plannerSelectedRoleIds = new Set(
-        defaultSelectedRolesForComplexity(state.snapshot.roles, state.plannerComplexity)
-      )
-    }
-  } catch (err) {
-    state.error = err?.message || String(err)
-  } finally {
-    state.loading = false
-    renderAll()
-  }
+  })()
+  return snapshotInFlight
 }
 
 async function loadWorkspaceTasks(workspacePath) {
@@ -1313,9 +1355,29 @@ async function mutateTopology(mutator, changeDesc = '', { layoutOnly = false } =
   renderBoard()
 }
 
+function isBotBlocked(b, snap = state.snapshot) {
+  if (!b) return false
+  if (b.isBlocked || b.isQuotaExhausted || isBlockedStatus(b.state)) return true
+  const waiting = snap?.triage?.waitingOnMe ?? []
+  return waiting.some(
+    (w) =>
+      (b.workspaceId && w.workspaceId === b.workspaceId) ||
+      (b.path && w.workspacePath === b.path) ||
+      (b.name && w.workspaceName === b.name)
+  )
+}
+
+function getBotBlockTag(b) {
+  if (b?.isQuotaExhausted) return '阻塞·Token耗尽暂停'
+  if (b?.blockReason) return `阻塞·${b.blockReason}`
+  return '阻塞·待拍板'
+}
+
 function renderBotCard(b, extraAttrs = '') {
   const topo = getTopology()
   const isPaused = Boolean(topo.pausedBots?.[b.botId]?.paused)
+  const isBlocked = isBotBlocked(b, state.snapshot)
+  const blockTag = getBotBlockTag(b)
   const pos = topo.positions?.[b.botId]
   const posStyle =
     pos && (Number(pos.x) || Number(pos.y))
@@ -1328,11 +1390,13 @@ function renderBotCard(b, extraAttrs = '') {
     ? esc(taskSummary)
     : `<span class="bot-work-empty">暂无正在进行的任务记录</span>`
   const isLive = Boolean(b.hasUnfinishedTask) && !isPaused
-  const taskLabel = isPaused
-    ? `<div class="bot-task-label" style="color:var(--warn)">⏸ 已暂停（当前步骤完成后落盘停止）</div>`
-    : isLive
-      ? `<div class="bot-task-label bot-task-label-live">● 当前任务概要</div>`
-      : `<div class="bot-task-label">最近任务概要</div>`
+  const taskLabel = isBlocked
+    ? `<div class="bot-task-label" style="color:var(--danger)">● ${esc(b.isQuotaExhausted ? '阻塞 · Token 耗尽已暂停' : b.blockReason ? `阻塞 · ${b.blockReason}` : '阻塞 · 需要决策 / 拍板')}</div>`
+    : isPaused
+      ? `<div class="bot-task-label" style="color:var(--warn)">⏸ 已暂停（当前步骤完成后落盘停止）</div>`
+      : isLive
+        ? `<div class="bot-task-label bot-task-label-live">● 当前任务概要</div>`
+        : `<div class="bot-task-label">最近任务概要</div>`
   const modelBadge = b.latestModel
     ? `<span class="model-pill" title="当前使用模型：${esc(b.latestModel)}">◆ ${esc(b.latestModel)}</span>`
     : ''
@@ -1350,10 +1414,10 @@ function renderBotCard(b, extraAttrs = '') {
               .map((s, idx) => {
                 const st = String(s.status ?? '').toLowerCase()
                 const cls =
-                  s.running || ['running', 'working', 'generating'].includes(st)
-                    ? 'sq-running'
-                    : ['blocked', 'waiting', 'needs_input'].includes(st)
-                      ? 'sq-blocked'
+                  isBlockedStatus(st)
+                    ? 'sq-blocked'
+                    : s.running || ['running', 'working', 'generating'].includes(st)
+                      ? 'sq-running'
                       : (s.totalTokens ?? 0) > 0
                         ? 'sq-active'
                         : 'sq-idle'
@@ -1364,7 +1428,8 @@ function renderBotCard(b, extraAttrs = '') {
         </div>`
       : ''
 
-  return `<div class="bot-card ${b.unread ? 'bot-card-unread' : ''} ${isPaused ? 'bot-card-paused' : ''}" ${extraAttrs} ${posStyle} data-node-bot-id="${esc(b.botId)}" data-paused="${isPaused ? '1' : '0'}" data-open-bot-id="${esc(b.botId)}" data-open-ws-id="${esc(b.workspaceId || '')}" data-open-ws-path="${esc(b.path || '')}" data-open-name="${esc(b.name)}" title="点击进入「${esc(b.name)}」会话；按住拖拽可调整位置">
+  const stateCardCls = isBlocked ? 'bot-card-blocked' : b.unread ? 'bot-card-unread' : ''
+  return `<div class="bot-card ${stateCardCls} ${isPaused && !isBlocked ? 'bot-card-paused' : ''}" ${extraAttrs} ${posStyle} data-node-bot-id="${esc(b.botId)}" data-paused="${isPaused ? '1' : '0'}" data-open-bot-id="${esc(b.botId)}" data-open-ws-id="${esc(b.workspaceId || '')}" data-open-ws-path="${esc(b.path || '')}" data-open-terminal-id="${esc(b.primaryTerminalId || '')}" data-open-name="${esc(b.name)}" title="点击进入「${esc(b.name)}」会话；按住拖拽可调整位置">
     <div class="bot-card-controls">
       <span class="drag-handle" title="按住拖拽调整框图位置">⋮⋮</span>
       <button class="bot-close-btn" data-action="close-bot-card" data-bot-id="${esc(b.botId)}" data-bot-name="${esc(b.name)}" title="关闭此框图（可随时恢复）">×</button>
@@ -1373,13 +1438,14 @@ function renderBotCard(b, extraAttrs = '') {
       ${renderAvatar({
         name: b.name,
         avatarDataUrl: b.avatarDataUrl,
-        status: isPaused ? 'paused' : b.state,
+        status: isBlocked ? 'blocked' : isPaused ? 'paused' : b.state,
         unread: b.unread
       })}
       <div class="bot-meta">
         <div class="bot-name-row">
           <strong class="bot-jump-link">${esc(b.name)}</strong>
-          ${isPaused ? `<span class="pill pill-warn">已暂停</span>` : ''}
+          ${isBlocked ? `<span class="pill pill-danger">${esc(blockTag)}</span>` : ''}
+          ${isPaused && !isBlocked ? `<span class="pill pill-warn">已暂停</span>` : ''}
           ${b.isCustomNode ? `<span class="pill pill-ready">自定义</span>` : ''}
           ${b.unread ? `<span class="pill pill-warn">未读</span>` : ''}
           ${!b.isCustomNode ? `<span class="bot-open-hint">进入会话 ↗</span>` : ''}
@@ -1532,20 +1598,22 @@ function renderBotRosterSection(snap) {
   const teamNameByBotId = grouped.teamNameByBotId
 
   const tabItems = [
-    { id: 'all', label: `全部 (${individualBots.length})`, activeDot: false, warnDot: false },
+    { id: 'all', label: `全部 (${individualBots.length})`, dangerDot: false, activeDot: false, warnDot: false },
     ...teams.map(({ team, members, unreadCount }) => ({
       id: `team:${team.botId}`,
       label: `${team.name} (${members.length})`,
-      activeDot: members.some((m) => m.hasUnfinishedTask),
-      warnDot: Boolean(team.unread || unreadCount > 0)
+      dangerDot: isBotBlocked(team, snap) || members.some((m) => isBotBlocked(m, snap)),
+      warnDot: Boolean(team.unread || unreadCount > 0),
+      activeDot: members.some((m) => m.hasUnfinishedTask)
     }))
   ]
   if (soloBots.length > 0) {
     tabItems.push({
       id: 'solo',
       label: `独立个人 Bot (${soloBots.length})`,
-      activeDot: soloBots.some((b) => b.hasUnfinishedTask),
-      warnDot: soloBots.some((b) => b.unread)
+      dangerDot: soloBots.some((b) => isBotBlocked(b, snap)),
+      warnDot: soloBots.some((b) => b.unread),
+      activeDot: soloBots.some((b) => b.hasUnfinishedTask)
     })
   }
 
@@ -1572,7 +1640,7 @@ function renderBotRosterSection(snap) {
           ${tabItems
             .map(
               (t) => `<button class="team-tab ${activeTeamTab === t.id ? 'active' : ''}" data-team-tab="${esc(t.id)}">
-                ${t.activeDot ? `<span class="team-tab-dot"></span>` : t.warnDot ? `<span class="team-tab-dot team-tab-dot-warn"></span>` : ''}
+                ${t.dangerDot ? `<span class="team-tab-dot team-tab-dot-danger" title="有阻塞待拍板"></span>` : t.warnDot ? `<span class="team-tab-dot team-tab-dot-warn" title="有未读回复"></span>` : t.activeDot ? `<span class="team-tab-dot"></span>` : ''}
                 <span>${esc(t.label)}</span>
               </button>`
             )
@@ -1649,12 +1717,20 @@ function renderBotRosterSection(snap) {
           <thead><tr><th>Bot</th><th>所属团队</th><th>当前模型</th><th>最近工作内容</th><th>今日 Token</th><th>常驻提示词 (SOUL.md)</th><th>状态</th></tr></thead>
           <tbody>
             ${visibleTableBots
-              .map(
-                (b) => `<tr>
+              .map((b) => {
+                const blocked = isBotBlocked(b, snap)
+                const paused = Boolean(topo.pausedBots?.[b.botId]?.paused)
+                const statusPill = blocked
+                  ? `<span class="pill pill-danger">${esc(getBotBlockTag(b))}</span>`
+                  : b.unread
+                    ? `<span class="pill pill-warn">未读</span>`
+                    : `<span class="pill pill-muted">${esc(paused ? 'paused' : b.state)}</span>`
+                return `<tr>
                   <td>
-                    <div class="row-inline bot-jump-link" data-open-bot-id="${esc(b.botId)}" data-open-ws-id="${esc(b.workspaceId || '')}" data-open-ws-path="${esc(b.path || '')}" data-open-name="${esc(b.name)}" title="点击跳转到「${esc(b.name)}」的会话">
-                      ${renderAvatar({ name: b.name, avatarDataUrl: b.avatarDataUrl, status: b.state, unread: b.unread, size: 'sm' })}
+                    <div class="row-inline bot-jump-link" data-open-bot-id="${esc(b.botId)}" data-open-ws-id="${esc(b.workspaceId || '')}" data-open-ws-path="${esc(b.path || '')}" data-open-terminal-id="${esc(b.primaryTerminalId || '')}" data-open-name="${esc(b.name)}" title="点击跳转到「${esc(b.name)}」的会话">
+                      ${renderAvatar({ name: b.name, avatarDataUrl: b.avatarDataUrl, status: blocked ? 'blocked' : b.state, unread: b.unread, size: 'sm' })}
                       <strong>${esc(b.name)}</strong>
+                      ${blocked ? `<span class="pill pill-danger">阻塞</span>` : ''}
                       ${b.unread ? `<span class="pill pill-warn">未读</span>` : ''}
                     </div>
                   </td>
@@ -1663,9 +1739,9 @@ function renderBotRosterSection(snap) {
                   <td class="muted">${esc(b.currentTaskSummary || b.latestWorkTitle || '暂无近期会话')}</td>
                   <td>${b.todayTokens ? `<strong>${formatTokens(b.todayTokens)}</strong>` : '<span class="muted">0</span>'}</td>
                   <td>${b.soulEstTokens > 0 ? `${formatTokens(b.soulEstTokens)} tok ${b.soulWarn ? `<span class="pill pill-danger">偏长</span>` : `<span class="pill pill-ready">精简</span>`}` : '<span class="muted">-</span>'}</td>
-                  <td><span class="pill pill-muted">${esc(topo.pausedBots?.[b.botId]?.paused ? 'paused' : b.state)}</span></td>
+                  <td>${statusPill}</td>
                 </tr>`
-              )
+              })
               .join('')}
           </tbody>
         </table>`
@@ -2003,21 +2079,22 @@ function renderBoard() {
       : `${
           waitingOnMe.length > 0
             ? `<table>
-                <thead><tr><th>Bot / 标题</th><th>工作空间 / 分支</th><th>Agent</th><th>状态</th></tr></thead>
+                <thead><tr><th>Bot / 标题（点击进入会话）</th><th>工作空间 / 分支</th><th>Agent</th><th>状态</th></tr></thead>
                 <tbody>
                   ${waitingOnMe
                     .map((w) => {
                       const botMatch = findBotForLabel(snap, w.workspaceName || w.title)
-                      return `<tr>
+                      return `<tr class="bot-jump-link" data-open-bot-id="${esc(botMatch?.botId || '')}" data-open-ws-id="${esc(w.workspaceId || '')}" data-open-ws-path="${esc(w.workspacePath || botMatch?.path || '')}" data-open-terminal-id="${esc(w.terminalId || '')}" data-open-name="${esc(w.workspaceName || w.title)}" title="点击跳转到「${esc(w.workspaceName || w.title)}」处理阻塞">
                         <td>
                           <div class="row-inline">
-                            ${renderAvatar({ name: w.workspaceName || w.title, avatarDataUrl: botMatch?.avatarDataUrl ?? null, status: w.status, size: 'sm' })}
+                            ${renderAvatar({ name: w.workspaceName || w.title, avatarDataUrl: botMatch?.avatarDataUrl ?? null, status: 'blocked', size: 'sm' })}
                             <strong>${esc(w.title)}</strong>
+                            <span class="muted" style="font-size:11px">↗</span>
                           </div>
                         </td>
                         <td>${esc(w.workspaceName)} ${w.branch ? `<span class="muted">(${esc(w.branch)})</span>` : ''}</td>
                         <td>${esc(w.agentKind)}</td>
-                        <td><span class="pill pill-danger">${esc(w.status)}</span></td>
+                        <td><span class="pill pill-danger" title="${esc(w.reason || w.status)}">${esc(w.isQuotaExhausted ? '阻塞·Token耗尽暂停' : w.blockReason ? `阻塞·${w.blockReason}` : `阻塞·待拍板 (${w.status})`)}</span></td>
                       </tr>`
                     })
                     .join('')}
@@ -2029,13 +2106,14 @@ function renderBoard() {
           unreadItems.length > 0
             ? `<div style="margin-top:${waitingOnMe.length > 0 ? '10px' : '0'}">
                 <div class="muted" style="margin-bottom:6px">有未读回复 / 待查看（${unreadItems.length} 项）：</div>
-                <div class="row-inline">
+                <div class="row-inline" style="flex-wrap:wrap;gap:6px">
                   ${unreadItems
                     .map((u) => {
                       const botMatch = findBotForLabel(snap, u.name)
-                      return `<span class="pill pill-warn bot-jump-link" style="gap:6px;padding:3px 9px 3px 4px" data-open-bot-id="${esc(botMatch?.botId || '')}" data-open-ws-id="${esc(u.workspaceId || '')}" data-open-ws-path="${esc(u.path || '')}" data-open-name="${esc(u.name)}" title="点击跳转到「${esc(u.name)}」">
-                        ${renderAvatar({ name: u.name, avatarDataUrl: botMatch?.avatarDataUrl ?? null, status: u.state, unread: true, size: 'sm' })}
-                        ${u.isBot ? 'Bot' : '工作区'} · ${esc(u.name)} ↗
+                      const pillCls = u.isBlocked ? 'pill-danger' : 'pill-warn'
+                      return `<span class="pill ${pillCls} bot-jump-link" style="gap:6px;padding:3px 9px 3px 4px" data-open-bot-id="${esc(u.botId || botMatch?.botId || '')}" data-open-ws-id="${esc(u.workspaceId || '')}" data-open-ws-path="${esc(u.path || '')}" data-open-terminal-id="${esc(u.terminalId || botMatch?.primaryTerminalId || '')}" data-open-name="${esc(u.name)}" title="点击跳转到「${esc(u.name)}」">
+                        ${renderAvatar({ name: u.name, avatarDataUrl: botMatch?.avatarDataUrl ?? null, status: u.isBlocked ? 'blocked' : u.state, unread: true, size: 'sm' })}
+                        ${u.isBot ? 'Bot' : '工作区'} · ${esc(u.name)}${u.isBlocked ? '（阻塞）' : ''} ↗
                       </span>`
                     })
                     .join('')}
@@ -2126,8 +2204,11 @@ function renderBoard() {
     ${renderNodeDrawer(snap)}
     <div class="card" id="section-waiting">
       <div class="card-header">
-        <h2 class="card-title">谁在等我（Blocked / Waiting / 未读回复）</h2>
-        <span class="pill pill-danger">${waitingOnMe.length} 阻塞 · ${unreadItems.length} 未读</span>
+        <h2 class="card-title">谁在等我（阻塞待拍板 / 未读回复）</h2>
+        <div class="row-inline" style="gap:6px">
+          <span class="pill ${waitingOnMe.length > 0 ? 'pill-danger' : 'pill-muted'}">${waitingOnMe.length} 阻塞·待拍板</span>
+          <span class="pill ${unreadItems.length > 0 ? 'pill-warn' : 'pill-muted'}">${unreadItems.length} 未读</span>
+        </div>
       </div>
       ${waitingHtml}
     </div>
@@ -2427,8 +2508,12 @@ function renderUsage() {
       ? `<p class="muted">暂未发现已安装 Agent 的 Token 统计。</p>`
       : `<div class="agent-stat-grid">${agentsList
           .map((a) => {
-            const pct5h = a.usedPercent5h != null ? a.usedPercent5h : Math.min(100, Math.round(((a.tokens5h || 0) / max5h) * 100))
-            const pct7d = a.usedPercent7d != null ? a.usedPercent7d : Math.min(100, Math.round(((a.tokens7d || 0) / max7d) * 100))
+            const rem5h = a.remainingPercent5h != null ? a.remainingPercent5h : a.usedPercent5h != null ? Math.max(0, 100 - a.usedPercent5h) : null
+            const rem7d = a.remainingPercent7d != null ? a.remainingPercent7d : a.usedPercent7d != null ? Math.max(0, 100 - a.usedPercent7d) : null
+            const tone5h = getRemainingTone(rem5h)
+            const tone7d = getRemainingTone(rem7d)
+            const pct5h = rem5h != null ? rem5h : Math.min(100, Math.round(((a.tokens5h || 0) / max5h) * 100))
+            const pct7d = rem7d != null ? rem7d : Math.min(100, Math.round(((a.tokens7d || 0) / max7d) * 100))
             const topModels = (a.models7d?.length ? a.models7d : a.models ?? []).slice(0, 2)
             return `<div class="agent-stat-card">
               <div class="agent-pop-row">
@@ -2437,15 +2522,15 @@ function renderUsage() {
               </div>
               <div class="agent-cycle-grid">
                 <div class="agent-cycle-box">
-                  <div class="agent-cycle-label"><span>5 小时周期</span><span>${a.usedPercent5h != null ? `<span class="agent-reset-pct">已用 ${a.usedPercent5h}%</span>` : `${a.sessionCount5h || 0} 会话`}</span></div>
+                  <div class="agent-cycle-label"><span>5 小时周期</span><span>${rem5h != null ? `<span class="${tone5h.text}" title="5 小时窗口已用 ${100 - rem5h}%">剩余 ${rem5h}%</span>` : `${a.sessionCount5h || 0} 会话`}</span></div>
                   <div class="agent-cycle-val">${formatTokens(a.tokens5h || 0)}</div>
-                  <div class="agent-cycle-bar"><div class="agent-cycle-bar-fill" style="width:${a.usedPercent5h != null ? a.usedPercent5h : a.tokens5h > 0 ? Math.max(6, pct5h) : 0}%"></div></div>
+                  <div class="agent-cycle-bar"><div class="agent-cycle-bar-fill ${rem5h != null ? tone5h.bar : ''}" style="width:${rem5h != null ? rem5h : a.tokens5h > 0 ? Math.max(6, pct5h) : 0}%"></div></div>
                   ${formatQuotaResetHtml(a.reset5hAt, a.reset5hSource, '5h')}
                 </div>
                 <div class="agent-cycle-box">
-                  <div class="agent-cycle-label"><span>7 天周期</span><span>${a.usedPercent7d != null ? `<span class="agent-reset-pct">已用 ${a.usedPercent7d}%</span>` : `${a.sessionCount7d || 0} 会话`}</span></div>
+                  <div class="agent-cycle-label"><span>7 天周期</span><span>${rem7d != null ? `<span class="${tone7d.text}" title="7 天窗口已用 ${100 - rem7d}%">剩余 ${rem7d}%</span>` : `${a.sessionCount7d || 0} 会话`}</span></div>
                   <div class="agent-cycle-val">${formatTokens(a.tokens7d || 0)}</div>
-                  <div class="agent-cycle-bar"><div class="agent-cycle-bar-fill agent-cycle-bar-fill-7d" style="width:${a.usedPercent7d != null ? a.usedPercent7d : a.tokens7d > 0 ? Math.max(6, pct7d) : 0}%"></div></div>
+                  <div class="agent-cycle-bar"><div class="agent-cycle-bar-fill ${rem7d != null ? tone7d.bar : 'agent-cycle-bar-fill-7d'}" style="width:${rem7d != null ? rem7d : a.tokens7d > 0 ? Math.max(6, pct7d) : 0}%"></div></div>
                   ${formatQuotaResetHtml(a.reset7dAt, a.reset7dSource, '7d')}
                 </div>
               </div>
@@ -2466,14 +2551,47 @@ function renderUsage() {
     usage.overview.byModel.length === 0
       ? `<p class="muted">当前时间窗内未扫描到可解析的本地模型 Token 日志。</p>`
       : `<div class="grid-cards">${usage.overview.byModel
-          .map(
-            (m) => `<div class="node-card">
+          .map((m) => {
+            const pq = m.planQuota
+            const q5 = pq?.remainingPercent5h
+            const q7 = pq?.remainingPercent7d
+            const t5 = getRemainingTone(q5)
+            const t7 = getRemainingTone(q7)
+            const quotaHtml =
+              pq && (q5 != null || q7 != null)
+                ? `<div class="model-quota-box">
+                    <div class="model-quota-row">
+                      <span class="muted">Token Plan${pq.planType ? ` (${esc(pq.planType)})` : ''}</span>
+                      <span class="muted" style="font-size:10.5px">${esc(pq.agentName || pq.agentId)}</span>
+                    </div>
+                    ${
+                      q5 != null
+                        ? `<div>
+                            <div class="model-quota-row"><span>5 小时内剩余</span><span class="${t5.text}">${q5}%</span></div>
+                            <div class="agent-cycle-bar"><div class="agent-cycle-bar-fill ${t5.bar}" style="width:${q5}%"></div></div>
+                            ${formatQuotaResetHtml(pq.reset5hAt, pq.reset5hSource, '5h')}
+                          </div>`
+                        : ''
+                    }
+                    ${
+                      q7 != null
+                        ? `<div>
+                            <div class="model-quota-row"><span>7 天内剩余</span><span class="${t7.text}">${q7}%</span></div>
+                            <div class="agent-cycle-bar"><div class="agent-cycle-bar-fill ${t7.bar}" style="width:${q7}%"></div></div>
+                            ${formatQuotaResetHtml(pq.reset7dAt, pq.reset7dSource, '7d')}
+                          </div>`
+                        : ''
+                    }
+                  </div>`
+                : ''
+            return `<div class="node-card">
               <strong>${esc(m.model)}</strong>
               <div>总计：<strong>${formatTokens(m.totalTokens)}</strong></div>
               <div class="muted">In: ${formatTokens(m.inputTokens)} · Out: ${formatTokens(m.outputTokens)}</div>
               <div class="muted">Cache Read: ${formatTokens(m.cacheReadInputTokens)} (${Math.round(m.cacheReadRatio * 100)}%)</div>
+              ${quotaHtml}
             </div>`
-          )
+          })
           .join('')}</div>`
 
   const teamRows = (usage.byTeam ?? [])
@@ -2915,11 +3033,12 @@ document.addEventListener('click', async (ev) => {
       return
     }
 
-    const jumpEl = ev.target.closest('[data-open-bot-id], [data-open-ws-id]')
+    const jumpEl = ev.target.closest('[data-open-bot-id], [data-open-ws-id], [data-open-ws-path]')
     if (jumpEl) {
       const botId = jumpEl.dataset.openBotId || ''
       const workspaceId = jumpEl.dataset.openWsId || ''
       const workspacePath = jumpEl.dataset.openWsPath || ''
+      const terminalId = jumpEl.dataset.openTerminalId || ''
       const label = jumpEl.dataset.openName || botId || '会话'
       if (botId.startsWith('custom-')) {
         showToast(`「${label}」为自定义规划框图，点击「安全落盘应用」即可下发到实际 Bot 任务`)
@@ -2927,11 +3046,12 @@ document.addEventListener('click', async (ev) => {
       }
       showToast(`正在跳转到「${label}」的会话…`)
       try {
-        const res = await callWorker('warroom.openBotSession', {
-          botId: botId || undefined,
-          workspaceId: workspaceId || undefined,
-          workspacePath: workspacePath || undefined
-        })
+        const payload = {}
+        if (botId) payload.botId = botId
+        if (workspaceId) payload.workspaceId = workspaceId
+        if (workspacePath) payload.workspacePath = workspacePath
+        if (terminalId) payload.terminalId = terminalId
+        const res = await callWorker('warroom.openBotSession', payload)
         if (res?.ok) {
           showToast(`已跳转到「${label}」`)
         } else {
@@ -3733,8 +3853,12 @@ function showAgentPopover(anchorEl) {
           ? `<div class="muted">暂未发现本地 Agent。</div>`
           : list
               .map((a) => {
-                const pct5h = a.usedPercent5h != null ? a.usedPercent5h : Math.min(100, Math.round(((a.tokens5h || 0) / max5h) * 100))
-                const pct7d = a.usedPercent7d != null ? a.usedPercent7d : Math.min(100, Math.round(((a.tokens7d || 0) / max7d) * 100))
+                const rem5h = a.remainingPercent5h != null ? a.remainingPercent5h : a.usedPercent5h != null ? Math.max(0, 100 - a.usedPercent5h) : null
+                const rem7d = a.remainingPercent7d != null ? a.remainingPercent7d : a.usedPercent7d != null ? Math.max(0, 100 - a.usedPercent7d) : null
+                const tone5h = getRemainingTone(rem5h)
+                const tone7d = getRemainingTone(rem7d)
+                const pct5h = rem5h != null ? rem5h : Math.min(100, Math.round(((a.tokens5h || 0) / max5h) * 100))
+                const pct7d = rem7d != null ? rem7d : Math.min(100, Math.round(((a.tokens7d || 0) / max7d) * 100))
                 const topModel = (a.models7d?.[0] || a.models?.[0])?.model || ''
                 return `<div class="agent-pop-item">
                   <div class="agent-pop-row">
@@ -3747,15 +3871,15 @@ function showAgentPopover(anchorEl) {
                   </div>
                   <div class="agent-cycle-grid">
                     <div class="agent-cycle-box">
-                      <div class="agent-cycle-label"><span>5 小时周期</span><span>${a.usedPercent5h != null ? `<span class="agent-reset-pct">已用 ${a.usedPercent5h}%</span>` : `${a.sessionCount5h || 0} 会话`}</span></div>
+                      <div class="agent-cycle-label"><span>5 小时周期</span><span>${rem5h != null ? `<span class="${tone5h.text}" title="5 小时窗口已用 ${100 - rem5h}%">剩余 ${rem5h}%</span>` : `${a.sessionCount5h || 0} 会话`}</span></div>
                       <div class="agent-cycle-val">${formatTokens(a.tokens5h || 0)}</div>
-                      <div class="agent-cycle-bar"><div class="agent-cycle-bar-fill" style="width:${a.usedPercent5h != null ? a.usedPercent5h : a.tokens5h > 0 ? Math.max(6, pct5h) : 0}%"></div></div>
+                      <div class="agent-cycle-bar"><div class="agent-cycle-bar-fill ${rem5h != null ? tone5h.bar : ''}" style="width:${rem5h != null ? rem5h : a.tokens5h > 0 ? Math.max(6, pct5h) : 0}%"></div></div>
                       ${formatQuotaResetHtml(a.reset5hAt, a.reset5hSource, '5h')}
                     </div>
                     <div class="agent-cycle-box">
-                      <div class="agent-cycle-label"><span>7 天周期</span><span>${a.usedPercent7d != null ? `<span class="agent-reset-pct">已用 ${a.usedPercent7d}%</span>` : `${a.sessionCount7d || 0} 会话`}</span></div>
+                      <div class="agent-cycle-label"><span>7 天周期</span><span>${rem7d != null ? `<span class="${tone7d.text}" title="7 天窗口已用 ${100 - rem7d}%">剩余 ${rem7d}%</span>` : `${a.sessionCount7d || 0} 会话`}</span></div>
                       <div class="agent-cycle-val">${formatTokens(a.tokens7d || 0)}</div>
-                      <div class="agent-cycle-bar"><div class="agent-cycle-bar-fill agent-cycle-bar-fill-7d" style="width:${a.usedPercent7d != null ? a.usedPercent7d : a.tokens7d > 0 ? Math.max(6, pct7d) : 0}%"></div></div>
+                      <div class="agent-cycle-bar"><div class="agent-cycle-bar-fill ${rem7d != null ? tone7d.bar : 'agent-cycle-bar-fill-7d'}" style="width:${rem7d != null ? rem7d : a.tokens7d > 0 ? Math.max(6, pct7d) : 0}%"></div></div>
                       ${formatQuotaResetHtml(a.reset7dAt, a.reset7dSource, '7d')}
                     </div>
                   </div>
@@ -4140,9 +4264,14 @@ window.addEventListener('resize', () => {
 })
 
 const orca = getOrca()
+let panelStatusRefreshTimer = null
 if (orca?.on) {
   orca.on('agent.status.changed', () => {
-    void refreshSnapshot({ forceUsage: false })
+    if (panelStatusRefreshTimer) return
+    panelStatusRefreshTimer = setTimeout(() => {
+      panelStatusRefreshTimer = null
+      void refreshSnapshot({ forceUsage: false })
+    }, 1500)
   })
 }
 

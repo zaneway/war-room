@@ -351,43 +351,23 @@ export async function pauseOrResumeBot({ botId, botName, botPath, currentTask, p
 }
 
 /**
- * Open and focus a Bot's chat session (or workspace) in the Orca desktop window.
+ * Open and focus a Bot's chat session (or workspace/terminal) in the Orca desktop window
+ * via CLI fallbacks when Host API is unavailable.
  */
-export async function openBotSessionCli({ botId, workspaceId, workspacePath }, options = {}) {
+export async function openBotSessionCli({ botId, workspaceId, workspacePath, terminalId }, options = {}) {
   const attempts = []
+  const cliOpts = { timeoutMs: 4500, ...options }
 
-  if (botId) {
-    const chatsRes = await runOrcaJson(['bot', 'chats', '--bot', botId], options)
-    if (chatsRes.ok) {
-      const chats = extractArray(chatsRes.data, ['chats', 'items', 'result'])
-      const targetChat = chats.find((c) => c?.active || c?.isHome || c?.home) ?? chats[0]
-      const chatId = targetChat?.id ?? targetChat?.chatId ?? targetChat?.sessionId ?? null
-      if (chatId) {
-        const openRes = await runOrcaJson(
-          ['bot', 'chats', 'open', String(chatId), '--bot', botId, '--focus'],
-          options
-        )
-        if (openRes.ok) {
-          return { ok: true, method: 'bot_chats_open', chatId: String(chatId) }
-        }
-        attempts.push(`bot chats open: ${openRes.error}`)
-      }
-    } else {
-      attempts.push(`bot chats: ${chatsRes.error}`)
+  if (terminalId) {
+    const termRes = await runOrcaJson(['terminal', 'switch', '--terminal', String(terminalId)], cliOpts)
+    if (termRes.ok) {
+      return { ok: true, method: 'terminal_switch', terminalId: String(terminalId) }
     }
-  }
-
-  if (botId && process.platform === 'darwin') {
-    try {
-      await execFileAsync('open', [`orca://bot/${encodeURIComponent(botId)}`], { timeout: 6000 })
-      return { ok: true, method: 'deep_link', url: `orca://bot/${botId}` }
-    } catch (err) {
-      attempts.push(`open deep link: ${err?.message || String(err)}`)
-    }
+    attempts.push(`terminal switch: ${termRes.error}`)
   }
 
   if (workspaceId) {
-    const actRes = await runOrcaJson(['worktree', 'activate', '--worktree', `id:${workspaceId}`], options)
+    const actRes = await runOrcaJson(['worktree', 'activate', '--worktree', `id:${workspaceId}`], cliOpts)
     if (actRes.ok) {
       return { ok: true, method: 'worktree_activate_id' }
     }
@@ -397,12 +377,33 @@ export async function openBotSessionCli({ botId, workspaceId, workspacePath }, o
   if (workspacePath) {
     const actPathRes = await runOrcaJson(
       ['worktree', 'activate', '--worktree', `path:${workspacePath}`],
-      options
+      cliOpts
     )
     if (actPathRes.ok) {
       return { ok: true, method: 'worktree_activate_path' }
     }
     attempts.push(`worktree activate path: ${actPathRes.error}`)
+  }
+
+  if (botId) {
+    const chatsRes = await runOrcaJson(['bot', 'chats', '--bot', botId], cliOpts)
+    if (chatsRes.ok) {
+      const chats = extractArray(chatsRes.data, ['chats', 'items', 'result'])
+      const targetChat = chats.find((c) => c?.active || c?.isHome || c?.home) ?? chats[0]
+      const chatId = targetChat?.id ?? targetChat?.chatId ?? targetChat?.sessionId ?? null
+      if (chatId) {
+        const openRes = await runOrcaJson(
+          ['bot', 'chats', 'open', String(chatId), '--bot', botId, '--focus'],
+          cliOpts
+        )
+        if (openRes.ok) {
+          return { ok: true, method: 'bot_chats_open', chatId: String(chatId) }
+        }
+        attempts.push(`bot chats open: ${openRes.error}`)
+      }
+    } else {
+      attempts.push(`bot chats: ${chatsRes.error}`)
+    }
   }
 
   return { ok: false, error: attempts.join(' | ') || 'no_target_specified' }

@@ -4,7 +4,7 @@
   "id": "war-room",
   "publisher": "zaneway",
   "name": "Orca War Room",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Dynamic multi-bot war room: visual orchestration graph, human-in-the-loop controls, token-saving file-handoff playbooks, and multi-dimensional token usage telemetry.",
   "license": "MIT",
   "engines": {
@@ -15,6 +15,7 @@
   "main": "src/worker/index.mjs",
   "capabilities": [
     { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
     { "kind": "agent:read" },
     { "kind": "history:read" },
     { "kind": "storage:own" }

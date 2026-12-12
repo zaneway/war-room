@@ -305,12 +305,33 @@ export default async function activate(orca) {
     }
   }
 
-  const buildSnapshot = async ({ window = 'today', forceUsage = false } = {}) => {
+  const SNAPSHOT_TTL_MS = 2500
+  const INSTALLED_AGENTS_TTL_MS = 60000
+  let cachedInstalledAgents = null
+  let cachedInstalledAgentsAt = 0
+  let lastSnapshot = null
+  let lastSnapshotAt = 0
+  let lastSnapshotWindow = null
+  const inFlightSnapshots = new Map()
+
+  const getInstalledAgentsCached = async (force = false) => {
+    if (!force && cachedInstalledAgents && Date.now() - cachedInstalledAgentsAt < INSTALLED_AGENTS_TTL_MS) {
+      return cachedInstalledAgents
+    }
+    const res = await listInstalledAgents({ timeoutMs: 4000 })
+    if (res.ok || !cachedInstalledAgents) {
+      cachedInstalledAgents = res
+      cachedInstalledAgentsAt = Date.now()
+    }
+    return cachedInstalledAgents
+  }
+
+  const buildSnapshotInner = async ({ window = 'today', forceUsage = false } = {}) => {
     const [workspacesRes, sessionsRes, installedRes, orchRes, roles, policy, overrides, topology] = await Promise.all([
       safeHostCall('workspace.list', { includeStatus: true }),
       safeHostCall('agent.listSessions', { limit: 200 }),
-      listInstalledAgents(),
-      fetchOrchestrationState(),
+      getInstalledAgentsCached(forceUsage),
+      fetchOrchestrationState({ timeoutMs: 4000 }),
       getRoles(),
       getPolicy(),
       getOverrides(),
@@ -336,7 +357,7 @@ export default async function activate(orca) {
         return (b.status?.lastActivityAt ?? 0) - (a.status?.lastActivityAt ?? 0)
       })
 
-    const workspacesToPoll = [...discoveredBots, ...nonBotWorkspaces.slice(0, 20)]
+    const workspacesToPoll = [...discoveredBots, ...nonBotWorkspaces.slice(0, 15)]
 
     const [agentSnapshots, botHealth] = await Promise.all([
       Promise.all(
@@ -384,6 +405,29 @@ export default async function activate(orca) {
       }
     }
 
+    const QUOTA_EXHAUSTED_RE =
+      /(rate[\s_-]?limit|quota|usage[\s_-]?limit|token[\s_-]?limit|credit|429|exhausted|exceeded|out of.*(token|quota|limit)|额度|配额|耗尽|用完|上限|限流)/i
+    const isBlockedState = (st) =>
+      [
+        'blocked',
+        'waiting',
+        'needs_input',
+        'needs_decision',
+        'paused',
+        'suspended',
+        'rate_limited',
+        'quota_exceeded',
+        'limit_reached',
+        'exhausted',
+        'error',
+        'failed'
+      ].includes(String(st ?? '').toLowerCase())
+    const isQuotaPaused = (st, reasonText = '') => {
+      const lower = String(st ?? '').toLowerCase()
+      if (['rate_limited', 'quota_exceeded', 'limit_reached', 'exhausted'].includes(lower)) return true
+      return (isBlockedState(lower) || lower === 'paused') && QUOTA_EXHAUSTED_RE.test(String(reasonText ?? ''))
+    }
+
     const waitingOnMe = []
     const runningAgents = []
     const activeTaskByWsId = new Map()
@@ -392,6 +436,23 @@ export default async function activate(orca) {
     for (const { workspace, agents } of agentSnapshots) {
       for (const ag of agents) {
         const status = String(ag.status ?? 'idle').toLowerCase()
+        const reasonText = String(
+          ag.waitingReason ??
+            ag.blockedReason ??
+            ag.error ??
+            ag.message ??
+            ag.statusText ??
+            workspace.status?.reason ??
+            workspace.status?.message ??
+            ''
+        ).trim()
+        const quotaExhausted = isQuotaPaused(status, reasonText)
+        const blocked = isBlockedState(status) || quotaExhausted
+        const blockReason = quotaExhausted
+          ? 'Token 耗尽暂停'
+          : status === 'paused' || status === 'suspended'
+            ? '已暂停阻塞'
+            : '需要决策 / 拍板'
         const entry = {
           workspaceId: workspace.workspaceId ?? workspace.id,
           workspaceName: workspace.displayName ?? workspace.name ?? workspace.branch ?? 'Workspace',
@@ -402,6 +463,9 @@ export default async function activate(orca) {
           agentKind: ag.agentKind ?? ag.agent ?? 'unknown',
           model: ag.model ?? ag.session?.model ?? null,
           status,
+          reason: reasonText || null,
+          isQuotaExhausted: quotaExhausted,
+          blockReason: blocked ? blockReason : null,
           sessionId: ag.sessionId ?? ag.session?.id ?? null,
           dispatchedTask: ag.dispatchedTask ?? null
         }
@@ -426,7 +490,7 @@ export default async function activate(orca) {
             sessionToWorkspaceId[entry.sessionId] = entry.workspaceId
           }
         }
-        if (status === 'blocked' || status === 'waiting' || status === 'needs_input') {
+        if (blocked) {
           waitingOnMe.push(entry)
         } else if (status === 'running' || status === 'working' || status === 'generating') {
           runningAgents.push(entry)
@@ -436,15 +500,27 @@ export default async function activate(orca) {
 
     const unreadItems = workspaces
       .filter((w) => Boolean(w.status?.unread))
-      .map((w) => ({
-        workspaceId: w.workspaceId ?? w.id,
-        name: w.displayName ?? w.name ?? 'Workspace',
-        project: w.project ?? null,
-        path: w.path ?? null,
-        isBot: isBotWorkspace(w),
-        state: w.status?.state ?? 'inactive',
-        lastActivityAt: w.status?.lastActivityAt ?? null
-      }))
+      .map((w) => {
+        const wsId = w.workspaceId ?? w.id
+        const isBot = isBotWorkspace(w)
+        const liveAgents = liveAgentsByWsId.get(wsId) ?? []
+        const primaryAgent =
+          liveAgents.find((a) => isBlockedState(a.status) && a.terminalId) ??
+          liveAgents.find((a) => a.terminalId) ??
+          null
+        return {
+          workspaceId: wsId,
+          botId: isBot && w.path ? path.basename(String(w.path)) : null,
+          terminalId: primaryAgent?.terminalId ?? null,
+          name: w.displayName ?? w.name ?? 'Workspace',
+          project: w.project ?? null,
+          path: w.path ?? null,
+          isBot,
+          isBlocked: isBlockedState(w.status?.state) || liveAgents.some((a) => isBlockedState(a.status)),
+          state: w.status?.state ?? 'inactive',
+          lastActivityAt: w.status?.lastActivityAt ?? null
+        }
+      })
       .sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0))
 
     const runs = (orchRes.runs ?? []).map((run) => {
@@ -557,7 +633,7 @@ export default async function activate(orca) {
       usage &&
         Array.isArray(usage.byAgent) &&
         usage.timeSeries?.['1d'] &&
-        (usage.byAgent.length === 0 || Object.prototype.hasOwnProperty.call(usage.byAgent[0], 'reset5hAt'))
+        (usage.byAgent.length === 0 || Object.prototype.hasOwnProperty.call(usage.byAgent[0], 'remainingPercent5h'))
     )
     if (forceUsage || !usage || !hasEnhancedUsage || usage.window !== window) {
       usage = await usageCollector.collect({
@@ -675,19 +751,85 @@ export default async function activate(orca) {
         })
         .slice(0, 12)
 
+      const liveAgents = liveAgentsByWsId.get(bh.workspaceId) ?? []
+      const blockedAgent = liveAgents.find((a) => isBlockedState(a.status) || a.isQuotaExhausted) ?? null
+      const primaryAgent =
+        (blockedAgent?.terminalId ? blockedAgent : null) ??
+        liveAgents.find((a) => ['running', 'working', 'generating'].includes(a.status) && a.terminalId) ??
+        liveAgents.find((a) => a.terminalId) ??
+        null
       const activeSession = sessions.find((s) => s.running || isUnfinishedState(s.status)) ?? null
       bh.sessions = sessions
       bh.activeSessionCount = sessions.filter((s) => s.running || isUnfinishedState(s.status)).length
+      bh.primaryTerminalId = primaryAgent?.terminalId ?? null
       bh.latestWorkTitle = active?.text || activeSession?.title || latestSess?.title || sessions[0]?.title || null
       bh.currentTaskSummary = bh.latestWorkTitle
       bh.latestWorkAt = activeSession?.updatedAt || latestSess?.ts || sessions[0]?.updatedAt || bh.lastActivityAt || null
       bh.latestModel = active?.model || activeSession?.model || bh.latestModel || sessions[0]?.model || null
+
+      const botAgentId = activeSession?.agentKind || liveAgents[0]?.agentKind || sessions[0]?.agentKind || null
+      const matchedAgentUsage = (usage?.byAgent ?? []).find(
+        (ag) =>
+          (botAgentId && ag.agentId === botAgentId) ||
+          (bh.latestModel && [...(ag.models ?? []), ...(ag.models7d ?? [])].some((m) => m.model === bh.latestModel))
+      )
+      const planExhausted = Boolean(
+        matchedAgentUsage &&
+          (matchedAgentUsage.remainingPercent5h === 0 || matchedAgentUsage.remainingPercent7d === 0)
+      )
+      const hasActiveOrPausedWork =
+        isUnfinishedState(bh.state) ||
+        bh.activeSessionCount > 0 ||
+        Boolean(bh.unread) ||
+        String(bh.state ?? '').toLowerCase() === 'paused' ||
+        Boolean(topology?.pausedBots?.[bh.botId])
+      const wsRaw = wsById.get(bh.workspaceId)
+      const wsReason = String(wsRaw?.status?.reason ?? wsRaw?.status?.message ?? '').trim()
+      const quotaExhausted =
+        Boolean(blockedAgent?.isQuotaExhausted) ||
+        isQuotaPaused(bh.state, wsReason) ||
+        (planExhausted && hasActiveOrPausedWork)
+
+      bh.isQuotaExhausted = quotaExhausted
+      bh.isBlocked =
+        quotaExhausted ||
+        isBlockedState(bh.state) ||
+        Boolean(blockedAgent) ||
+        sessions.some((s) => isBlockedState(s.status))
+      bh.blockReason = quotaExhausted
+        ? 'Token 耗尽暂停'
+        : blockedAgent?.blockReason ||
+          (String(bh.state ?? '').toLowerCase() === 'paused' ? '已暂停阻塞' : bh.isBlocked ? '需要决策 / 拍板' : null)
+      if (bh.isBlocked && !isBlockedState(bh.state)) {
+        bh.state = quotaExhausted ? 'quota_exceeded' : blockedAgent?.status || 'blocked'
+      }
       bh.hasUnfinishedTask =
+        bh.isBlocked ||
         isUnfinishedState(bh.state) ||
         bh.activeSessionCount > 0 ||
         Boolean(bh.unread)
+
+      if (bh.isBlocked && !waitingOnMe.some((w) => w.workspaceId === bh.workspaceId)) {
+        waitingOnMe.push({
+          workspaceId: bh.workspaceId,
+          workspaceName: bh.name,
+          workspacePath: bh.path || null,
+          branch: wsRaw?.branch ?? null,
+          terminalId: bh.primaryTerminalId,
+          title: bh.latestWorkTitle || bh.name,
+          agentKind: botAgentId || matchedAgentUsage?.name || 'bot',
+          model: bh.latestModel,
+          status: quotaExhausted ? 'quota_exceeded' : bh.state,
+          reason: wsReason || (quotaExhausted ? 'Token 配额已耗尽被暂停' : null),
+          isQuotaExhausted: quotaExhausted,
+          blockReason: bh.blockReason,
+          sessionId: activeSession?.sessionId ?? null,
+          dispatchedTask: bh.latestWorkTitle
+        })
+      }
     }
     botHealth.sort((a, b) => {
+      if (a.isBlocked !== b.isBlocked) return a.isBlocked ? -1 : 1
       if (a.unread !== b.unread) return a.unread ? -1 : 1
       if ((b.todayTokens ?? 0) !== (a.todayTokens ?? 0)) return (b.todayTokens ?? 0) - (a.todayTokens ?? 0)
       return (b.latestWorkAt ?? 0) - (a.latestWorkAt ?? 0)
@@ -704,7 +846,7 @@ export default async function activate(orca) {
     const alerts = buildTokenAlerts({ usage, botHealth, policy })
     const soulTemplates = buildSoulTemplates(policy)
 
-    return {
+    const snapshot = {
       generatedAt: new Date().toISOString(),
       triage: {
         waitingOnMe,
@@ -728,6 +870,30 @@ export default async function activate(orca) {
       policy,
       usage
     }
+    lastSnapshot = snapshot
+    lastSnapshotAt = Date.now()
+    lastSnapshotWindow = window
+    return snapshot
+  }
+
+  const buildSnapshot = async ({ window = 'today', forceUsage = false } = {}) => {
+    if (
+      !forceUsage &&
+      lastSnapshot &&
+      lastSnapshotWindow === window &&
+      Date.now() - lastSnapshotAt < SNAPSHOT_TTL_MS
+    ) {
+      return lastSnapshot
+    }
+    const key = `${window}:${forceUsage ? '1' : '0'}`
+    if (inFlightSnapshots.has(key)) {
+      return inFlightSnapshots.get(key)
+    }
+    const promise = buildSnapshotInner({ window, forceUsage }).finally(() => {
+      inFlightSnapshots.delete(key)
+    })
+    inFlightSnapshots.set(key, promise)
+    return promise
   }
 
   // ---- Phase 1 & Phase 2 Panel RPC Handlers ----
@@ -1085,19 +1251,65 @@ export default async function activate(orca) {
   })
 
   orca.panels.handle('warroom.openBotSession', async (input) => {
-    const botId = input?.botId || null
-    const workspaceId = input?.workspaceId || null
-    const workspacePath = input?.workspacePath || null
-    if (!botId && !workspaceId && !workspacePath) {
+    let botId = input?.botId || null
+    let workspaceId = input?.workspaceId || null
+    let workspacePath = input?.workspacePath || null
+    let terminalId = input?.terminalId || null
+
+    // Resolve missing workspaceId / workspacePath / terminalId from the latest cached snapshot
+    if (lastSnapshot && (!workspaceId || !terminalId)) {
+      const matchBot = (lastSnapshot.botHealth ?? []).find(
+        (b) =>
+          (workspaceId && b.workspaceId === workspaceId) ||
+          (botId && b.botId === botId) ||
+          (workspacePath && b.path === workspacePath)
+      )
+      if (matchBot) {
+        if (!workspaceId && matchBot.workspaceId) workspaceId = matchBot.workspaceId
+        if (!workspacePath && matchBot.path) workspacePath = matchBot.path
+        if (!botId && matchBot.botId) botId = matchBot.botId
+        if (!terminalId && matchBot.primaryTerminalId) terminalId = matchBot.primaryTerminalId
+      } else if (!workspaceId && workspacePath) {
+        const matchWs = (lastSnapshot.workspaces ?? []).find((w) => w.path === workspacePath)
+        if (matchWs) workspaceId = matchWs.workspaceId ?? matchWs.id ?? null
+      }
+    }
+
+    if (!botId && !workspaceId && !workspacePath && !terminalId) {
       return { ok: false, error: 'missing_target' }
     }
+
+    let permissionDenied = false
+    if (terminalId) {
+      const termRes = await safeHostCall('terminal.focus', { terminalId })
+      if (!termRes?.__error && termRes?.focused !== false) {
+        return { ok: true, method: 'host_terminal_focus', terminalId }
+      }
+      if (String(termRes?.__error || '').includes('not_permitted')) {
+        permissionDenied = true
+      }
+    }
+
     if (workspaceId) {
       const hostRes = await safeHostCall('workspace.open', { workspaceId })
       if (!hostRes?.__error) {
-        return { ok: true, method: 'host_workspace_open' }
+        return { ok: true, method: 'host_workspace_open', workspaceId }
+      }
+      if (String(hostRes?.__error || '').includes('not_permitted')) {
+        permissionDenied = true
       }
     }
-    return openBotSessionCli({ botId, workspaceId, workspacePath })
+
+    const cliRes = await openBotSessionCli({ botId, workspaceId, workspacePath, terminalId })
+    if (cliRes.ok) return cliRes
+
+    if (permissionDenied) {
+      return {
+        ok: false,
+        error: 'not_permitted: 插件新增了 workspace:write 跳转权限，请在 Orca 中重新加载插件并批准权限'
+      }
+    }
+    return cliRes
   })
 
   orca.panels.handle('warroom.saveTopology', async (input) => {
@@ -1190,12 +1402,27 @@ export default async function activate(orca) {
     })
   })
 
+  let bgRefreshTimer = null
+  const scheduleBackgroundRefresh = (delayMs = 2000) => {
+    if (bgRefreshTimer) return
+    bgRefreshTimer = setTimeout(() => {
+      bgRefreshTimer = null
+      void buildSnapshot({ forceUsage: false }).catch(() => {})
+    }, delayMs)
+  }
+  cleanupFns.push(() => {
+    if (bgRefreshTimer) {
+      clearTimeout(bgRefreshTimer)
+      bgRefreshTimer = null
+    }
+  })
+
   if (typeof orca.events?.on === 'function') {
     const subAgent = orca.events.on('agent.status.changed', () => {
-      void buildSnapshot({ forceUsage: false })
+      scheduleBackgroundRefresh(2000)
     })
     const subWs = orca.events.on('workspace.created', () => {
-      void buildSnapshot({ forceUsage: false })
+      scheduleBackgroundRefresh(1500)
     })
     if (typeof subAgent?.dispose === 'function') cleanupFns.push(() => subAgent.dispose())
     else if (typeof subAgent === 'function') cleanupFns.push(subAgent)
@@ -1203,7 +1430,7 @@ export default async function activate(orca) {
     else if (typeof subWs === 'function') cleanupFns.push(subWs)
   }
 
-  void buildSnapshot({ forceUsage: false })
+  scheduleBackgroundRefresh(300)
 }
 
 export async function deactivate() {

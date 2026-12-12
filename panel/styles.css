@@ -185,10 +185,10 @@ body {
   border: 1px solid var(--border);
 }
 
-.pill-danger { border-color: var(--danger); color: var(--danger); }
+.pill-danger { border-color: var(--danger); color: var(--danger); background: rgba(239, 68, 68, 0.12); }
 .pill-running { border-color: var(--running); color: var(--running); }
 .pill-ready { border-color: var(--ready); color: var(--ready); }
-.pill-warn { border-color: var(--warn); color: var(--warn); }
+.pill-warn { border-color: var(--warn); color: var(--warn); background: rgba(245, 158, 11, 0.12); }
 .pill-muted { color: var(--muted); }
 
 .btn {
@@ -465,8 +465,15 @@ textarea {
 }
 
 .bot-card-unread {
-  border-color: rgba(245, 158, 11, 0.55);
-  background: rgba(245, 158, 11, 0.05);
+  border-color: rgba(245, 158, 11, 0.72);
+  background: rgba(245, 158, 11, 0.08);
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.25);
+}
+
+.bot-card-blocked {
+  border-color: rgba(239, 68, 68, 0.82);
+  background: rgba(239, 68, 68, 0.1);
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.3);
 }
 
 .bot-card-head {
@@ -771,6 +778,12 @@ textarea {
 
 .team-tab-dot-warn {
   background: var(--warn);
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.28);
+}
+
+.team-tab-dot-danger {
+  background: var(--danger);
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.32);
 }
 
 /* ---- Dynamic Flowing Connector Lines (Team Org Tree & Causal DAG) ---- */
@@ -1721,4 +1734,48 @@ textarea {
   font-size: 10.5px;
   font-weight: 600;
   color: #f59e0b;
+}
+
+.rem-ok {
+  color: #10b981;
+  font-weight: 600;
+}
+
+.rem-warn {
+  color: #f59e0b;
+  font-weight: 600;
+}
+
+.rem-danger {
+  color: #ef4444;
+  font-weight: 600;
+}
+
+.bar-rem-ok {
+  background: linear-gradient(90deg, #10b981, #34d399) !important;
+}
+
+.bar-rem-warn {
+  background: linear-gradient(90deg, #f59e0b, #fbbf24) !important;
+}
+
+.bar-rem-danger {
+  background: linear-gradient(90deg, #ef4444, #f87171) !important;
+}
+
+.model-quota-box {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.model-quota-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
 }

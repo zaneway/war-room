@@ -318,10 +318,17 @@ test('TokenUsageCollector extracts official Codex rate_limits reset times and co
     assert.equal(codex.planType, 'pro')
     assert.equal(codex.reset5hSource, 'official')
     assert.equal(codex.usedPercent5h, 42)
+    assert.equal(codex.remainingPercent5h, 58)
     assert.equal(Date.parse(codex.reset5hAt), primaryResetSec * 1000)
     assert.equal(codex.reset7dSource, 'official')
     assert.equal(codex.usedPercent7d, 18)
+    assert.equal(codex.remainingPercent7d, 82)
     assert.equal(Date.parse(codex.reset7dAt), secondaryResetSec * 1000)
+
+    const codexModel = report.overview.byModel.find((m) => m.model === 'gpt-5.3-codex')
+    assert.ok(codexModel?.planQuota)
+    assert.equal(codexModel.planQuota.remainingPercent5h, 58)
+    assert.equal(codexModel.planQuota.remainingPercent7d, 82)
 
     const claude = report.byAgent.find((a) => a.agentId === 'claude')
     assert.ok(claude)
