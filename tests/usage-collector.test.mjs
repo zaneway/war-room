@@ -340,3 +340,77 @@ test('TokenUsageCollector extracts official Codex rate_limits reset times and co
     await rm(tmpHome, { recursive: true, force: true })
   }
 })
+
+test('TokenUsageCollector detects terminal quota-exhausted sessions (including 0-token failures) and clears recovered sessions', async () => {
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), 'warroom-quota-block-'))
+  try {
+    const claudeDir = path.join(tmpHome, '.claude', 'projects', 'bots')
+    await mkdir(claudeDir, { recursive: true })
+
+    const nowMs = Date.parse('2026-12-12T10:00:00.000Z')
+    const botBlockedPath = path.join(tmpHome, '.orca', 'bots', 'bot-blocked')
+    const botRecoveredPath = path.join(tmpHome, '.orca', 'bots', 'bot-recovered')
+
+    // 1. 0-token session that immediately hits a usage limit error
+    const blockedLog = JSON.stringify({
+      sessionId: 'sess-quota-0',
+      cwd: botBlockedPath,
+      timestamp: new Date(nowMs - 5 * 60 * 1000).toISOString(),
+      isApiErrorMessage: true,
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        model: 'claude-opus-4-6',
+        content: [{ type: 'text', text: "You've hit your limit · resets 2pm (Asia/Shanghai)" }]
+      }
+    })
+    await writeFile(path.join(claudeDir, 'blocked.jsonl'), blockedLog + '\n', 'utf8')
+
+    // 2. Session that hit a rate limit earlier but later succeeded with output tokens
+    const recoveredLog = [
+      JSON.stringify({
+        sessionId: 'sess-recovered',
+        cwd: botRecoveredPath,
+        timestamp: new Date(nowMs - 60 * 60 * 1000).toISOString(),
+        type: 'error',
+        error: { message: '429 rate_limit_error: usage limit reached' }
+      }),
+      JSON.stringify({
+        sessionId: 'sess-recovered',
+        cwd: botRecoveredPath,
+        timestamp: new Date(nowMs - 10 * 60 * 1000).toISOString(),
+        type: 'assistant',
+        message: {
+          id: 'm-ok-1',
+          role: 'assistant',
+          model: 'claude-opus-4-6',
+          usage: { input_tokens: 400, output_tokens: 120 }
+        }
+      })
+    ].join('\n')
+    await writeFile(path.join(claudeDir, 'recovered.jsonl'), recoveredLog + '\n', 'utf8')
+
+    const collector = new TokenUsageCollector()
+    const report = await collector.collect({
+      homeDir: tmpHome,
+      nowMs,
+      window: 'today',
+      workspaces: [
+        { id: 'ws-b1', name: '受限Bot', path: botBlockedPath },
+        { id: 'ws-b2', name: '已恢复Bot', path: botRecoveredPath }
+      ]
+    })
+
+    const blockedSess = report.allSessions.find((s) => s.sessionId === 'sess-quota-0')
+    const recoveredSess = report.allSessions.find((s) => s.sessionId === 'sess-recovered')
+    assert.ok(blockedSess, '0-token quota-blocked session should be retained in allSessions')
+    assert.equal(blockedSess.quotaBlocked, true)
+    assert.equal(blockedSess.botId, 'bot-blocked')
+    assert.match(blockedSess.quotaErrorMessage, /hit your limit/i)
+
+    assert.ok(recoveredSess)
+    assert.equal(recoveredSess.quotaBlocked, false)
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true })
+  }
+})

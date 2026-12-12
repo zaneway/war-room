@@ -25,6 +25,65 @@ const DAY_MS = 24 * HOUR_MS
 const MAX_LOG_FILE_BYTES = 32 * 1024 * 1024
 const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve))
 
+export const QUOTA_ERROR_RE =
+  /(hit your.*limit|usage[\s_-]?limit|rate[\s_-]?limit|quota[\s_-]?(exceeded|exhausted|limit|reached)|insufficient_quota|token[\s_-]?limit|credit balance|too many requests|\b429\b|limit resets|you'?ve reached.*limit|out of.*(token|quota|limit|usage)|capacity.*exhausted|额度.*(用完|耗尽|上限|不足)|配额.*(用完|耗尽|上限|不足)|用量.*(耗尽|上限|达上限)|限流)/i
+
+function flattenMessageText(val) {
+  if (!val) return ''
+  if (typeof val === 'string') return val
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => (typeof item === 'string' ? item : item?.text ?? item?.message ?? ''))
+      .filter(Boolean)
+      .join(' ')
+  }
+  if (typeof val === 'object') {
+    return String(val.message ?? val.text ?? val.reason ?? val.code ?? '')
+  }
+  return ''
+}
+
+export function extractQuotaErrorFromRecord(record, fallbackTsMs = Date.now()) {
+  if (!record || typeof record !== 'object') return null
+  const type = String(record.type ?? '').toLowerCase()
+  const payloadType = String(record.payload?.type ?? '').toLowerCase()
+  const stopReason = String(record.message?.stop_reason ?? record.stop_reason ?? '').toLowerCase()
+  const isErrorRecord =
+    Boolean(record.isApiErrorMessage) ||
+    type === 'error' ||
+    payloadType === 'error' ||
+    payloadType === 'turn_aborted' ||
+    Boolean(record.error) ||
+    Boolean(record.payload?.error) ||
+    stopReason === 'rate_limit'
+
+  // Strictly require an explicit error / API-error / aborted-turn record so normal assistant prose discussing tokens or quotas never false-triggers
+  if (!isErrorRecord) return null
+
+  const candidates = [
+    flattenMessageText(record.error),
+    flattenMessageText(record.payload?.error),
+    flattenMessageText(record.payload?.message),
+    flattenMessageText(record.payload?.reason),
+    flattenMessageText(record.message?.content),
+    flattenMessageText(record.content)
+  ].filter(Boolean)
+
+  const joined = candidates.join(' | ').trim()
+  if (
+    stopReason === 'rate_limit' ||
+    String(record.error ?? '').toLowerCase() === 'rate_limit' ||
+    (joined && QUOTA_ERROR_RE.test(joined))
+  ) {
+    const atMs = parseTimestampMs(record.timestamp ?? record.createdAt ?? record.message?.timestamp) || fallbackTsMs
+    return {
+      atMs,
+      message: (joined || stopReason || 'model_quota_exhausted').slice(0, 200)
+    }
+  }
+  return null
+}
+
 export function getDefaultLogRoots(homeDir = os.homedir()) {
   return [
     { agentId: 'claude', dir: path.join(homeDir, '.claude', 'projects'), format: 'jsonl' },
@@ -141,6 +200,7 @@ export async function parseJsonlSessionFile(filePath, agentId, fallbackMtimeMs =
   let latestTs = null
   let turns = 0
   let latestRateLimits = null
+  let terminalQuotaError = null
 
   const normalizeResetMs = (val) => {
     if (val == null) return null
@@ -229,6 +289,14 @@ export async function parseJsonlSessionFile(filePath, agentId, fallbackMtimeMs =
       null
     if (maybeSid) ctx.sessionId = String(maybeSid)
 
+    const quotaErr = extractQuotaErrorFromRecord(record, fallbackMtimeMs)
+    if (quotaErr) {
+      terminalQuotaError = quotaErr
+      if (!latestTs || new Date(quotaErr.atMs).toISOString() > String(latestTs)) {
+        latestTs = new Date(quotaErr.atMs).toISOString()
+      }
+    }
+
     const msgId = record.message?.id ?? record.requestId ?? null
     if (msgId) {
       if (seenMsgIds.has(msgId)) continue
@@ -237,6 +305,11 @@ export async function parseJsonlSessionFile(filePath, agentId, fallbackMtimeMs =
 
     const u = extractUsageFromRecord(record, agentId, ctx)
     if (!u) continue
+
+    // If a subsequent turn produced actual model output without an API error, the session recovered
+    if (!quotaErr && !record.isApiErrorMessage && u.outputTokens > 0) {
+      terminalQuotaError = null
+    }
 
     // Deduplicate identical consecutive Codex token_count snapshots
     if (u.codexCumulativeTotal != null && u.codexCumulativeTotal > 0) {
@@ -291,6 +364,7 @@ export async function parseJsonlSessionFile(filePath, agentId, fallbackMtimeMs =
     totalTokens,
     models,
     rateLimits: latestRateLimits,
+    terminalQuotaError,
     hourlyBuckets: Array.from(hourlyMap.values())
   }
 }
@@ -356,14 +430,18 @@ export class TokenUsageCollector {
 
         const cached = this.fileCache.get(filePath)
         if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
-          if (cached.parsed.totalTokens > 0) parsedSessions.push(cached.parsed)
+          if (cached.parsed.totalTokens > 0 || cached.parsed.terminalQuotaError || cached.parsed.rateLimits) {
+            parsedSessions.push(cached.parsed)
+          }
           continue
         }
 
         try {
           const parsed = await parseJsonlSessionFile(filePath, root.agentId, info.mtimeMs)
           this.fileCache.set(filePath, { mtimeMs: info.mtimeMs, size: info.size, parsed })
-          if (parsed.totalTokens > 0) parsedSessions.push(parsed)
+          if (parsed.totalTokens > 0 || parsed.terminalQuotaError || parsed.rateLimits) {
+            parsedSessions.push(parsed)
+          }
         } catch {
           // Skip unreadable files
         }
@@ -481,6 +559,14 @@ export class TokenUsageCollector {
           agentEntry.rateLimits = session.rateLimits
         }
       }
+      if (session.terminalQuotaError) {
+        if (
+          !agentEntry.latestQuotaError ||
+          (session.terminalQuotaError.atMs || 0) >= (agentEntry.latestQuotaError.atMs || 0)
+        ) {
+          agentEntry.latestQuotaError = session.terminalQuotaError
+        }
+      }
 
       const buckets = Array.isArray(session.hourlyBuckets) && session.hourlyBuckets.length > 0
         ? session.hourlyBuckets
@@ -536,13 +622,18 @@ export class TokenUsageCollector {
         addToTimeSeries(tsBuilders['30d'], tsRef, hb.totalTokens, dims)
       }
 
+      const hasRecentQuotaError = Boolean(
+        session.terminalQuotaError &&
+          (!windowCutoffMs || (session.terminalQuotaError.atMs || session.mtimeMs || 0) >= Math.min(windowCutoffMs, nowMs - 12 * HOUR_MS))
+      )
+
       // Filter buckets belonging to the active `window` for main overview & tables
       const windowBuckets =
         windowCutoffMs > 0
           ? buckets.filter((hb) => (hb.latestMs || hb.hourMs || 0) >= windowCutoffMs)
           : buckets
 
-      if (windowBuckets.length === 0) continue
+      if (windowBuckets.length === 0 && !hasRecentQuotaError) continue
 
       const sessionModelsMap = new Map()
       let sessionWindowTokens = 0
@@ -554,13 +645,15 @@ export class TokenUsageCollector {
         sessionWindowTokens += hb.totalTokens
         sessionWindowTurns += hb.turns || 0
       }
-      if (sessionWindowTokens <= 0) continue
+      if (sessionWindowTokens <= 0 && !hasRecentQuotaError) continue
 
-      windowSessionCount += 1
+      if (sessionWindowTokens > 0) windowSessionCount += 1
       const sessionModels = Array.from(sessionModelsMap.values())
       const sessionCacheRead = sessionModels.reduce((s, m) => s + m.cacheReadInputTokens, 0)
       const primaryModel =
-        sessionModels.slice().sort((a, b) => b.totalTokens - a.totalTokens)[0]?.model ?? `${session.agentId}:default`
+        sessionModels.slice().sort((a, b) => b.totalTokens - a.totalTokens)[0]?.model ??
+        session.models?.[0]?.model ??
+        `${session.agentId}:default`
 
       sessionSummaries.push({
         sessionId: session.sessionId,
@@ -575,8 +668,14 @@ export class TokenUsageCollector {
         cacheReadInputTokens: sessionCacheRead,
         cacheReadRatio:
           sessionWindowTokens > 0 ? Number((sessionCacheRead / sessionWindowTokens).toFixed(3)) : 0,
+        quotaBlocked: Boolean(session.terminalQuotaError),
+        quotaErrorMessage: session.terminalQuotaError?.message ?? null,
+        quotaErrorAt: session.terminalQuotaError?.atMs
+          ? new Date(session.terminalQuotaError.atMs).toISOString()
+          : null,
         latestTs: session.latestTs
       })
+      if (sessionWindowTokens <= 0) continue
 
       // 0. By Agent (active window)
       agentEntry.sessionCount += 1
@@ -687,10 +786,18 @@ export class TokenUsageCollector {
     const byAgent = Array.from(byAgentMap.values())
       .map((a) => {
         const rl = a.rateLimits
-        const official5hActive = Boolean(rl?.primary?.resetsAtMs && rl.primary.resetsAtMs > nowMs)
-        const official7dActive = Boolean(rl?.secondary?.resetsAtMs && rl.secondary.resetsAtMs > nowMs)
-        const official5hMs = official5hActive ? rl.primary.resetsAtMs : null
-        const official7dMs = official7dActive ? rl.secondary.resetsAtMs : null
+        const rlObservedRecent5h = Boolean(rl?.observedAtMs && nowMs - rl.observedAtMs < 5 * HOUR_MS)
+        const rlObservedRecent7d = Boolean(rl?.observedAtMs && nowMs - rl.observedAtMs < 7 * DAY_MS)
+        const official5hActive = Boolean(
+          (rl?.primary?.resetsAtMs && rl.primary.resetsAtMs > nowMs) ||
+            (!rl?.primary?.resetsAtMs && rl?.primary && rlObservedRecent5h)
+        )
+        const official7dActive = Boolean(
+          (rl?.secondary?.resetsAtMs && rl.secondary.resetsAtMs > nowMs) ||
+            (!rl?.secondary?.resetsAtMs && rl?.secondary && rlObservedRecent7d)
+        )
+        const official5hMs = rl?.primary?.resetsAtMs && rl.primary.resetsAtMs > nowMs ? rl.primary.resetsAtMs : null
+        const official7dMs = rl?.secondary?.resetsAtMs && rl.secondary.resetsAtMs > nowMs ? rl.secondary.resetsAtMs : null
         const rolling5hMs = a.tokens5h > 0 && a.earliest5hMs ? a.earliest5hMs + 5 * HOUR_MS : null
         const rolling7dMs = a.tokens7d > 0 && a.earliest7dMs ? a.earliest7dMs + 7 * DAY_MS : null
 

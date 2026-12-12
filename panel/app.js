@@ -44,7 +44,18 @@ const state = {
   selectedArtifactTaskId: '',
   artifactFiles: [],
   selectedArtifactFile: '',
-  artifactContent: ''
+  artifactContent: '',
+  // Lazy loading state (core homepage first; secondary sections & non-active tabs load on demand)
+  lazy: {
+    usageLoading: false,
+    usageLoadedWindow: null,
+    orchExpanded: false,
+    orchLoading: false,
+    orchLoaded: false,
+    alertsExpanded: false,
+    agentsLoading: false,
+    agentsLoaded: false
+  }
 }
 
 let lastDragEndedAt = 0
@@ -884,9 +895,11 @@ function drawAllTeamConnectors() {
     const key = stage.dataset.teamKey.replace(/[^a-zA-Z0-9_-]/g, '')
     const defs = svgEl('defs')
     for (const [suffix, color] of [
-      ['active', '#38bdf8'],
-      ['idle', 'rgba(148, 155, 168, 0.55)'],
-      ['custom', '#a855f7'],
+      ['collab', '#10b981'],
+      ['active', '#22d3ee'],
+      ['blocked', '#ef4444'],
+      ['idle', 'rgba(148, 155, 168, 0.38)'],
+      ['custom', '#c084fc'],
       ['paused', '#f59e0b']
     ]) {
       const m = svgEl('marker', {
@@ -911,30 +924,66 @@ function drawAllTeamConnectors() {
       const laneOffset = ((idx % 3) - 1) * 4
       const d = buildSmartOrthogonalPath(a1, a2, 10, laneOffset)
 
+      const isBlocked =
+        edge.fromEl.dataset.botBlocked === '1' || edge.toEl.dataset.botBlocked === '1'
       const isPaused =
         edge.fromEl.dataset.paused === '1' || edge.toEl.dataset.paused === '1'
-      const flowing =
-        !isPaused &&
-        (edge.fromEl.dataset.unfinished === '1' || edge.toEl.dataset.unfinished === '1')
+      const isUnread =
+        edge.fromEl.dataset.botUnread === '1' || edge.toEl.dataset.botUnread === '1'
+      const fromRunning = edge.fromEl.dataset.botRunning === '1'
+      const toRunning = edge.toEl.dataset.botRunning === '1'
+      const bothRunning = !isPaused && !isBlocked && fromRunning && toRunning
+      const oneRunning = !isPaused && !isBlocked && !bothRunning && (fromRunning || toRunning)
 
-      let stroke = 'rgba(148, 155, 168, 0.42)'
+      let stroke = 'rgba(148, 155, 168, 0.24)'
+      let glowStroke = ''
+      let glowWidth = '7'
       let markerSuffix = 'idle'
-      let strokeWidth = '1.7'
+      let strokeWidth = '1.4'
       let dash = ''
+      let flowClass = ''
+      let pulseColor = ''
+      let pulseDur = ''
+      let stateLabel = '空闲'
 
-      if (isPaused) {
+      if (isBlocked) {
+        stroke = '#ef4444'
+        glowStroke = 'rgba(239, 68, 68, 0.24)'
+        markerSuffix = 'blocked'
+        strokeWidth = '2.4'
+        dash = '5 4'
+        stateLabel = '阻塞待处理'
+      } else if (bothRunning) {
+        stroke = '#10b981'
+        glowStroke = 'rgba(16, 185, 129, 0.28)'
+        glowWidth = '8.5'
+        markerSuffix = 'collab'
+        strokeWidth = '2.8'
+        flowClass = 'edge-flowing-collab'
+        pulseColor = '#34d399'
+        pulseDur = '1.15s'
+        stateLabel = '双向联动工作中'
+      } else if (oneRunning) {
+        stroke = edge.isCustom ? '#e879f9' : '#22d3ee'
+        glowStroke = edge.isCustom ? 'rgba(232, 121, 249, 0.24)' : 'rgba(34, 211, 238, 0.24)'
+        glowWidth = '7.5'
+        markerSuffix = edge.isCustom ? 'custom' : 'active'
+        strokeWidth = '2.5'
+        flowClass = 'edge-flowing'
+        pulseColor = edge.isCustom ? '#f0abfc' : '#67e8f9'
+        pulseDur = '1.6s'
+        stateLabel = '联动流转中'
+      } else if (isPaused || isUnread) {
         stroke = '#f59e0b'
         markerSuffix = 'paused'
         strokeWidth = '1.9'
         dash = '4 4'
+        stateLabel = isPaused ? '已暂停' : '有未读回复'
       } else if (edge.isCustom) {
         stroke = '#a855f7'
         markerSuffix = 'custom'
-        strokeWidth = '2.2'
-      } else if (flowing) {
-        stroke = '#38bdf8'
-        markerSuffix = 'active'
-        strokeWidth = '2.2'
+        strokeWidth = '2.0'
+        stateLabel = '自定义连线'
       }
 
       const fromName = edge.fromEl.dataset.openName || edge.fromId
@@ -948,7 +997,7 @@ function drawAllTeamConnectors() {
         'data-edge-custom': edge.isCustom ? '1' : '0'
       })
       const title = svgEl('title')
-      title.textContent = `点击关闭连线：${fromName} → ${toName}`
+      title.textContent = `[${stateLabel}] 点击关闭连线：${fromName} → ${toName}`
       group.appendChild(title)
 
       group.appendChild(
@@ -961,9 +1010,23 @@ function drawAllTeamConnectors() {
         })
       )
 
+      if (glowStroke) {
+        group.appendChild(
+          svgEl('path', {
+            d,
+            fill: 'none',
+            stroke: glowStroke,
+            'stroke-width': glowWidth,
+            'stroke-linecap': 'round',
+            'stroke-linejoin': 'round',
+            'pointer-events': 'none'
+          })
+        )
+      }
+
       const visAttrs = {
         d,
-        class: flowing ? 'edge-visible edge-flowing' : 'edge-visible',
+        class: flowClass ? `edge-visible ${flowClass}` : 'edge-visible',
         fill: 'none',
         stroke,
         'stroke-width': strokeWidth,
@@ -973,6 +1036,23 @@ function drawAllTeamConnectors() {
       }
       if (dash) visAttrs['stroke-dasharray'] = dash
       group.appendChild(svgEl('path', visAttrs))
+
+      if (pulseColor) {
+        const bead = svgEl('circle', {
+          r: bothRunning ? '3.6' : '3.1',
+          fill: pulseColor,
+          'pointer-events': 'none'
+        })
+        bead.appendChild(
+          svgEl('animateMotion', {
+            dur: pulseDur,
+            repeatCount: 'indefinite',
+            path: d
+          })
+        )
+        group.appendChild(bead)
+      }
+
       svg.appendChild(group)
     })
   }
@@ -1026,21 +1106,34 @@ function defaultSelectedRolesForComplexity(roles, complexity) {
 
 let snapshotInFlight = null
 let pendingForceUsage = false
+let usageInFlight = null
+let orchInFlight = null
+let agentsInFlight = null
 
-async function refreshSnapshot({ forceUsage = false } = {}) {
+async function refreshSnapshot({ forceUsage = false, mode = 'core' } = {}) {
   if (snapshotInFlight) {
     if (forceUsage) pendingForceUsage = true
     return snapshotInFlight
   }
+  const effMode = forceUsage ? 'full' : mode
   state.loading = true
   state.error = null
   renderTopbar()
   snapshotInFlight = (async () => {
     try {
-      state.snapshot = await callWorker('warroom.getSnapshot', {
+      const snap = await callWorker('warroom.getSnapshot', {
         window: state.usageWindow,
-        forceUsage
+        forceUsage,
+        mode: effMode
       })
+      state.snapshot = snap
+      if (snap?.lazyMeta) {
+        if (snap.lazyMeta.orchestrationLoaded) state.lazy.orchLoaded = true
+        if (snap.lazyMeta.installedAgentsLoaded) state.lazy.agentsLoaded = true
+        if (snap.lazyMeta.usageLoaded && !snap.lazyMeta.usageStale) {
+          state.lazy.usageLoadedWindow = state.usageWindow
+        }
+      }
       if (!state.artifactWorkspacePath && state.snapshot?.workspaces?.length > 0) {
         const firstLocal = state.snapshot.workspaces.find((w) => w.path)
         if (firstLocal?.path) {
@@ -1060,11 +1153,149 @@ async function refreshSnapshot({ forceUsage = false } = {}) {
       renderAll()
       if (pendingForceUsage) {
         pendingForceUsage = false
-        void refreshSnapshot({ forceUsage: true })
+        void loadUsageLazy({ window: state.usageWindow, force: true })
       }
     }
   })()
   return snapshotInFlight
+}
+
+async function loadOrchestrationLazy({ force = false } = {}) {
+  if (orchInFlight) return orchInFlight
+  if (!force && state.lazy.orchLoaded) return
+  state.lazy.orchLoading = true
+  if (state.activeTab === 'board') renderBoard()
+  orchInFlight = (async () => {
+    try {
+      const res = await callWorker('warroom.loadOrchestration', { force })
+      if (state.snapshot && res) {
+        state.snapshot = {
+          ...state.snapshot,
+          runs: res.runs ?? [],
+          triage: {
+            ...(state.snapshot.triage ?? {}),
+            readyTasks: res.readyTasks ?? []
+          },
+          cliStatus: {
+            ...(state.snapshot.cliStatus ?? {}),
+            orchestrationOk: Boolean(res.ok),
+            orchestrationLazy: false,
+            orchestrationError: res.orchestrationError ?? null
+          },
+          lazyMeta: {
+            ...(state.snapshot.lazyMeta ?? {}),
+            orchestrationLoaded: true
+          }
+        }
+        state.lazy.orchLoaded = true
+      }
+    } catch (err) {
+      showToast(`编排任务加载失败：${err?.message || String(err)}`)
+    } finally {
+      state.lazy.orchLoading = false
+      orchInFlight = null
+      renderTopbar()
+      if (state.activeTab === 'board') renderBoard()
+    }
+  })()
+  return orchInFlight
+}
+
+async function loadInstalledAgentsLazy({ force = false } = {}) {
+  if (agentsInFlight) return agentsInFlight
+  if (!force && state.lazy.agentsLoaded) return
+  state.lazy.agentsLoading = true
+  agentsInFlight = (async () => {
+    try {
+      const res = await callWorker('warroom.loadInstalledAgents', { force })
+      if (state.snapshot && res) {
+        state.snapshot = {
+          ...state.snapshot,
+          installedAgents: res.agents ?? [],
+          cliStatus: {
+            ...(state.snapshot.cliStatus ?? {}),
+            agentsOk: Boolean(res.ok),
+            agentsLazy: false
+          },
+          lazyMeta: {
+            ...(state.snapshot.lazyMeta ?? {}),
+            installedAgentsLoaded: true
+          }
+        }
+        state.lazy.agentsLoaded = true
+      }
+    } catch {
+      // Keep existing snapshot silently
+    } finally {
+      state.lazy.agentsLoading = false
+      agentsInFlight = null
+      renderTopbar()
+      if (state.activeTab === 'policy') renderPolicy()
+      if (state.activeTab === 'usage') renderUsage()
+    }
+  })()
+  return agentsInFlight
+}
+
+async function loadUsageLazy({ window = state.usageWindow, force = false, silent = false } = {}) {
+  if (usageInFlight) return usageInFlight
+  if (!force && state.lazy.usageLoadedWindow === window && !state.snapshot?.lazyMeta?.usageStale) {
+    return
+  }
+  state.lazy.usageLoading = true
+  if (!silent && state.activeTab === 'usage') renderUsage()
+  if (!silent && state.activeTab === 'board' && state.lazy.alertsExpanded) renderBoard()
+  usageInFlight = (async () => {
+    try {
+      const res = await callWorker('warroom.loadUsage', { window, force })
+      if (state.snapshot && res?.ok) {
+        state.snapshot = {
+          ...state.snapshot,
+          usage: res.usage,
+          alerts: res.alerts ?? state.snapshot.alerts,
+          botHealth: res.botHealth ?? state.snapshot.botHealth,
+          triage: res.triage ?? state.snapshot.triage,
+          installedAgents: res.installedAgents ?? state.snapshot.installedAgents,
+          cliStatus: res.cliStatus ?? state.snapshot.cliStatus,
+          lazyMeta: {
+            ...(state.snapshot.lazyMeta ?? {}),
+            ...(res.lazyMeta ?? {}),
+            usageLoaded: true,
+            usageStale: false,
+            installedAgentsLoaded: true
+          }
+        }
+        state.lazy.usageLoadedWindow = window
+        state.lazy.agentsLoaded = true
+      }
+    } catch (err) {
+      if (!silent) showToast(`Token 用量扫描失败：${err?.message || String(err)}`)
+    } finally {
+      state.lazy.usageLoading = false
+      usageInFlight = null
+      renderTopbar()
+      if (state.activeTab === 'usage') renderUsage()
+      else if (state.activeTab === 'board') renderBoard()
+      else if (state.activeTab === 'policy') renderPolicy()
+    }
+  })()
+  return usageInFlight
+}
+
+async function ensureTabDataLoaded(tab) {
+  if (tab === 'artifacts') {
+    if (state.artifactWorkspacePath && state.workspaceTasks.length === 0) {
+      await loadWorkspaceTasks(state.artifactWorkspacePath)
+    }
+    return
+  }
+  if (tab === 'usage') {
+    await loadUsageLazy({ window: state.usageWindow, force: false })
+    return
+  }
+  if (tab === 'policy') {
+    await loadInstalledAgentsLazy({ force: false })
+  }
 }
 
 async function loadWorkspaceTasks(workspacePath) {
@@ -1132,10 +1363,15 @@ function renderTopbar() {
     badge.className = 'pill pill-danger'
     badge.removeAttribute('title')
   } else {
-    const agentCount = snap?.installedAgents?.length ?? snap?.usage?.byAgent?.length ?? 0
-    badge.textContent = `已发现 ${agentCount} 个 Agent`
+    const agentCount = snap?.installedAgents?.length || snap?.usage?.byAgent?.length || 0
+    const isLazyAgents = Boolean(snap?.cliStatus?.agentsLazy && agentCount === 0)
+    badge.textContent = state.lazy.agentsLoading
+      ? '检测 Agent…'
+      : isLazyAgents
+        ? 'Agent 用量（悬停加载）'
+        : `已发现 ${agentCount} 个 Agent`
     badge.className = 'pill pill-ready has-agent-popover'
-    badge.title = '悬停查看各 Agent 5小时 / 7天 Token 消耗，点击进入 Token 统计'
+    badge.title = '悬停按需加载并查看各 Agent 5小时 / 7天 Token 消耗，点击进入 Token 统计'
   }
 }
 
@@ -1389,12 +1625,22 @@ function renderBotCard(b, extraAttrs = '') {
   const workText = taskSummary
     ? esc(taskSummary)
     : `<span class="bot-work-empty">暂无正在进行的任务记录</span>`
-  const isLive = Boolean(b.hasUnfinishedTask) && !isPaused
+  const botSessions = Array.isArray(b.sessions) ? b.sessions : []
+  const isActivelyRunning =
+    !isPaused &&
+    !isBlocked &&
+    (Boolean(b.isRunning) ||
+      ['running', 'working', 'generating', 'in_progress', 'dispatched'].includes(
+        String(b.state ?? '').toLowerCase()
+      ) ||
+      botSessions.some(
+        (s) => Boolean(s.running) || ['running', 'working', 'generating'].includes(String(s.status ?? '').toLowerCase())
+      ))
   const taskLabel = isBlocked
     ? `<div class="bot-task-label" style="color:var(--danger)">● ${esc(b.isQuotaExhausted ? '阻塞 · Token 耗尽已暂停' : b.blockReason ? `阻塞 · ${b.blockReason}` : '阻塞 · 需要决策 / 拍板')}</div>`
     : isPaused
       ? `<div class="bot-task-label" style="color:var(--warn)">⏸ 已暂停（当前步骤完成后落盘停止）</div>`
-      : isLive
+      : isActivelyRunning
         ? `<div class="bot-task-label bot-task-label-live">● 当前任务概要</div>`
         : `<div class="bot-task-label">最近任务概要</div>`
   const modelBadge = b.latestModel
@@ -1413,15 +1659,20 @@ function renderBotCard(b, extraAttrs = '') {
             ${sessions
               .map((s, idx) => {
                 const st = String(s.status ?? '').toLowerCase()
-                const cls =
-                  isBlockedStatus(st)
-                    ? 'sq-blocked'
-                    : s.running || ['running', 'working', 'generating'].includes(st)
+                const isSessBlocked = isBlockedStatus(st) || Boolean(s.isQuotaExhausted)
+                const isSessUnread = Boolean(s.unread)
+                const isSessRunning = Boolean(s.running) || ['running', 'working', 'generating'].includes(st)
+                const cls = isSessBlocked
+                  ? 'sq-blocked'
+                  : isSessUnread
+                    ? 'sq-unread'
+                    : isSessRunning
                       ? 'sq-running'
                       : (s.totalTokens ?? 0) > 0
                         ? 'sq-active'
                         : 'sq-idle'
-                return `<span class="session-sq ${cls}" data-session-bot="${esc(b.botId)}" data-session-idx="${idx}"></span>`
+                const sTitle = s.title || `会话 #${idx + 1}`
+                return `<span class="session-sq ${cls}" data-session-bot="${esc(b.botId)}" data-session-idx="${idx}" data-open-bot-id="${esc(b.botId)}" data-open-ws-id="${esc(b.workspaceId || '')}" data-open-ws-path="${esc(b.path || '')}" data-open-session-id="${esc(s.sessionId || '')}" data-open-terminal-id="${esc(s.terminalId || '')}" data-open-session-title="${esc(sTitle)}" data-open-name="${esc(b.name)}" data-open-mode="session"></span>`
               })
               .join('')}
           </div>
@@ -1429,7 +1680,7 @@ function renderBotCard(b, extraAttrs = '') {
       : ''
 
   const stateCardCls = isBlocked ? 'bot-card-blocked' : b.unread ? 'bot-card-unread' : ''
-  return `<div class="bot-card ${stateCardCls} ${isPaused && !isBlocked ? 'bot-card-paused' : ''}" ${extraAttrs} ${posStyle} data-node-bot-id="${esc(b.botId)}" data-paused="${isPaused ? '1' : '0'}" data-open-bot-id="${esc(b.botId)}" data-open-ws-id="${esc(b.workspaceId || '')}" data-open-ws-path="${esc(b.path || '')}" data-open-terminal-id="${esc(b.primaryTerminalId || '')}" data-open-name="${esc(b.name)}" title="点击进入「${esc(b.name)}」会话；按住拖拽可调整位置">
+  return `<div class="bot-card ${stateCardCls} ${isPaused && !isBlocked ? 'bot-card-paused' : ''}" ${extraAttrs} ${posStyle} data-node-bot-id="${esc(b.botId)}" data-paused="${isPaused ? '1' : '0'}" data-bot-running="${isActivelyRunning ? '1' : '0'}" data-bot-blocked="${isBlocked ? '1' : '0'}" data-bot-unread="${b.unread ? '1' : '0'}" data-open-bot-id="${esc(b.botId)}" data-open-ws-id="${esc(b.workspaceId || '')}" data-open-ws-path="${esc(b.path || '')}" data-open-terminal-id="${esc(b.primaryTerminalId || '')}" data-open-name="${esc(b.name)}" data-open-mode="default" title="点击进入「${esc(b.name)}」默认会话；点击下方方块精准跳转对应会话">
     <div class="bot-card-controls">
       <span class="drag-handle" title="按住拖拽调整框图位置">⋮⋮</span>
       <button class="bot-close-btn" data-action="close-bot-card" data-bot-id="${esc(b.botId)}" data-bot-name="${esc(b.name)}" title="关闭此框图（可随时恢复）">×</button>
@@ -1748,7 +1999,7 @@ function renderBotRosterSection(snap) {
       : `<div class="org-tree">
           ${visibleTeams
             .map(({ team, members, leads, specialists, totalTokens, unreadCount }, teamIdx) => {
-              const hasTeamFlow = members.some((m) => m.hasUnfinishedTask && !topo.pausedBots?.[m.botId]?.paused)
+              const hasTeamFlow = members.some((m) => m.isRunning && !topo.pausedBots?.[m.botId]?.paused)
               const zoomKey = `team:${team.botId}`
               const z = Math.round(Math.max(0.4, Math.min(1.5, Number(state.teamZooms?.[zoomKey]) || 1)) * 100) / 100
               const zoomPct = Math.round(z * 100)
@@ -1789,7 +2040,7 @@ function renderBotRosterSection(snap) {
                             leads.length > 0
                               ? `<div>
                                    <div class="org-tier-label">L1 · 团队负责人 / 调度路由（${leads.length}）</div>
-                                   <div class="org-root-row">${leads.map((b) => renderBotCard(b, `data-team-role="lead" data-unfinished="${b.hasUnfinishedTask ? '1' : '0'}"`)).join('')}</div>
+                                   <div class="org-root-row">${leads.map((b) => renderBotCard(b, 'data-team-role="lead"')).join('')}</div>
                                  </div>`
                               : ''
                           }
@@ -1798,7 +2049,7 @@ function renderBotRosterSection(snap) {
                               ? `<div>
                                    <div class="org-tier-label">L2 · 专业执行与验证成员（${specialists.length}）</div>
                                    <div class="org-children-grid">
-                                     ${specialists.map((b) => renderBotCard(b, `data-team-role="member" data-unfinished="${b.hasUnfinishedTask ? '1' : '0'}"`)).join('')}
+                                     ${specialists.map((b) => renderBotCard(b, 'data-team-role="member"')).join('')}
                                    </div>
                                  </div>`
                               : leads.length === 0
@@ -1840,7 +2091,7 @@ function renderBotRosterSection(snap) {
                           <div class="team-tree-stage" data-team-key="solo">
                             <svg class="team-tree-svg"></svg>
                             <div class="team-tree-content">
-                              <div class="bot-roster-grid">${visibleSoloBots.map((b) => renderBotCard(b, `data-unfinished="${b.hasUnfinishedTask ? '1' : '0'}"`)).join('')}</div>
+                              <div class="bot-roster-grid">${visibleSoloBots.map((b) => renderBotCard(b)).join('')}</div>
                             </div>
                           </div>
                         </div>
@@ -2123,80 +2374,137 @@ function renderBoard() {
         }`
 
   const alerts = snap.alerts ?? []
-  const alertsHtml =
-    alerts.length === 0
-      ? ''
-      : `<div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">省 Token 实时诊断与治理建议</h2>
-              <span class="muted">自动检测长会话膨胀、负责人占比过高与 SOUL.md 偏长问题</span>
-            </div>
-            <span class="pill pill-warn">${alerts.length} 条建议</span>
+  const usageStale = Boolean(snap.lazyMeta?.usageStale)
+  const alertsHtml = !state.lazy.alertsExpanded
+    ? `<div class="card" id="section-alerts">
+        <div class="card-header" style="margin-bottom:0">
+          <div class="row-inline" style="gap:8px">
+            <h2 class="card-title">省 Token 实时诊断与治理建议</h2>
+            <span class="pill ${alerts.length > 0 ? 'pill-warn' : 'pill-muted'}">${alerts.length > 0 ? `${alerts.length} 条建议` : usageStale ? '按需懒加载' : '状态良好'}</span>
           </div>
-          <div class="alert-list">
-            ${alerts
-              .map(
-                (a) => `<div class="alert-item alert-${esc(a.severity)}">
-                  <div>
-                    <strong>${esc(a.title)}</strong>
-                    <div class="muted">${esc(a.detail)}</div>
-                  </div>
-                  <div class="row-inline">
-                    ${
-                      a.botId
-                        ? `<button class="btn btn-xs" title="为该 Bot 开启全新对话，清空膨胀的历史上下文以节省 Token" data-action="rotate-bot" data-bot-id="${esc(a.botId)}" data-bot-name="${esc(a.botName || a.botId)}">新开会话</button>`
-                        : ''
-                    }
-                    ${
-                      a.kind === 'lead_heavy' || a.kind === 'soul_bloat'
-                        ? `<button class="btn btn-secondary btn-xs" data-tab="policy">查看省 Token 模板</button>`
-                        : ''
-                    }
-                  </div>
-                </div>`
-              )
-              .join('')}
+          <button class="btn btn-secondary btn-xs" data-action="toggle-lazy-alerts">${state.lazy.usageLoading ? '扫描中…' : '展开诊断 ▾'}</button>
+        </div>
+      </div>`
+    : `<div class="card" id="section-alerts">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">省 Token 实时诊断与治理建议</h2>
+            <span class="muted">${state.lazy.usageLoading ? '正在按需扫描最新 Token 用量日志…' : '自动检测长会话膨胀、负责人占比过高与 SOUL.md 偏长问题'}</span>
           </div>
-        </div>`
+          <div class="row-inline" style="gap:6px">
+            <span class="pill ${alerts.length > 0 ? 'pill-warn' : 'pill-muted'}">${alerts.length} 条建议</span>
+            <button class="btn btn-secondary btn-xs" data-action="toggle-lazy-alerts">收起 ▴</button>
+          </div>
+        </div>
+        ${
+          alerts.length === 0
+            ? `<p class="muted">${state.lazy.usageLoading ? '正在扫描用量诊断…' : '当前未检测到会话膨胀或 SOUL 偏长告警。'}</p>`
+            : `<div class="alert-list">${alerts
+                .map(
+                  (a) => `<div class="alert-item alert-${esc(a.severity)}">
+                    <div>
+                      <strong>${esc(a.title)}</strong>
+                      <div class="muted">${esc(a.detail)}</div>
+                    </div>
+                    <div class="row-inline">
+                      ${
+                        a.botId
+                          ? `<button class="btn btn-xs" title="为该 Bot 开启全新对话，清空膨胀的历史上下文以节省 Token" data-action="rotate-bot" data-bot-id="${esc(a.botId)}" data-bot-name="${esc(a.botName || a.botId)}">新开会话</button>`
+                          : ''
+                      }
+                      ${
+                        a.kind === 'lead_heavy' || a.kind === 'soul_bloat'
+                          ? `<button class="btn btn-secondary btn-xs" data-tab="policy">查看省 Token 模板</button>`
+                          : ''
+                      }
+                    </div>
+                  </div>`
+                )
+                .join('')}</div>`
+        }
+      </div>`
 
   const visibleRuns = runs.filter(
     (r) => !(r.nodes.length === 0 && (r.id === 'run_unbound' || r.id === 'run_legacy_local'))
   )
 
-  const runsHtml =
-    visibleRuns.length === 0
-      ? `<div class="card">
-          <div class="card-header"><h2 class="card-title">编排因果依赖关系图（按实际任务动态渲染）</h2></div>
-          <p class="muted">当前未检测到活跃的 Orchestration Run。点击右上角「+ 新建动态任务」即可按难度动态组装角色并初始化统一产物目录。下方为本机正在运行的 Bot 队伍（${runningAgents.length} 个）：</p>
-          ${
-            runningAgents.length > 0
-              ? `<div class="swimlane">${runningAgents
-                  .map((a) => {
-                    const botMatch = findBotForLabel(snap, a.workspaceName || a.title)
-                    return `<div class="node-card node-running">
-                      <div class="dag-node-head">
-                        ${renderAvatar({ name: a.workspaceName || a.title, avatarDataUrl: botMatch?.avatarDataUrl ?? null, status: a.status, size: 'sm' })}
-                        <div class="dag-node-title">${esc(a.title)}</div>
-                        <span class="pill pill-running">${esc(a.status)}</span>
-                      </div>
-                      <div class="muted">${esc(a.workspaceName)} · ${esc(a.agentKind)}</div>
-                    </div>`
-                  })
-                  .join('')}</div>`
-              : ''
-          }
-        </div>`
-      : visibleRuns.map((run) => renderRunCausalCard(snap, run)).join('')
+  let orchAndReadyHtml = ''
+  if (!state.lazy.orchExpanded) {
+    const orchSummary = state.lazy.orchLoaded
+      ? `${visibleRuns.length} 个编排任务 · ${readyTasks.length} 项就绪`
+      : '按需懒加载（点击后拉取编排任务图与就绪队列）'
+    orchAndReadyHtml = `<div class="card" id="section-ready">
+      <div class="card-header" style="margin-bottom:0">
+        <div class="row-inline" style="gap:8px;flex-wrap:wrap">
+          <h2 class="card-title">编排因果依赖关系图 & 就绪队列</h2>
+          <span class="pill pill-muted">${esc(orchSummary)}</span>
+        </div>
+        <button class="btn btn-secondary btn-xs" data-action="toggle-lazy-orch">展开并加载 ▾</button>
+      </div>
+    </div>`
+  } else if (state.lazy.orchLoading && !state.lazy.orchLoaded) {
+    orchAndReadyHtml = `<div class="card" id="section-ready">
+      <div class="card-header">
+        <h2 class="card-title">编排因果依赖关系图 & 就绪队列</h2>
+        <button class="btn btn-secondary btn-xs" data-action="toggle-lazy-orch">收起 ▴</button>
+      </div>
+      <p class="muted">正在按需拉取 Orca 编排任务与依赖关系…</p>
+    </div>`
+  } else {
+    const runsHtml =
+      visibleRuns.length === 0
+        ? `<div class="card">
+            <div class="card-header">
+              <h2 class="card-title">编排因果依赖关系图（按实际任务动态渲染）</h2>
+              <div class="row-inline" style="gap:6px">
+                <button class="btn btn-secondary btn-xs" data-action="refresh-lazy-orch">${state.lazy.orchLoading ? '刷新中…' : '刷新编排'}</button>
+                <button class="btn btn-secondary btn-xs" data-action="toggle-lazy-orch">收起 ▴</button>
+              </div>
+            </div>
+            <p class="muted">当前未检测到活跃的 Orchestration Run。点击右上角「+ 新建动态任务」即可按难度动态组装角色并初始化统一产物目录。下方为本机正在运行的 Bot 队伍（${runningAgents.length} 个）：</p>
+            ${
+              runningAgents.length > 0
+                ? `<div class="swimlane">${runningAgents
+                    .map((a) => {
+                      const botMatch = findBotForLabel(snap, a.workspaceName || a.title)
+                      return `<div class="node-card node-running">
+                        <div class="dag-node-head">
+                          ${renderAvatar({ name: a.workspaceName || a.title, avatarDataUrl: botMatch?.avatarDataUrl ?? null, status: a.status, size: 'sm' })}
+                          <div class="dag-node-title">${esc(a.title)}</div>
+                          <span class="pill pill-running">${esc(a.status)}</span>
+                        </div>
+                        <div class="muted">${esc(a.workspaceName)} · ${esc(a.agentKind)}</div>
+                      </div>`
+                    })
+                    .join('')}</div>`
+                : ''
+            }
+          </div>`
+        : visibleRuns.map((run) => renderRunCausalCard(snap, run)).join('')
 
-  const readyHtml =
-    readyTasks.length === 0
-      ? `<p class="muted">暂无等待派发的就绪任务。</p>`
-      : `<div class="row-inline">${readyTasks
-          .map(
-            (t) => `<button class="pill pill-ready" style="background:transparent;cursor:pointer" data-action="select-node" data-run="${esc(t.runId)}" data-task="${esc(t.taskId)}">${esc(t.title)} (${esc(t.runId)}) → 去派发</button>`
-          )
-          .join('')}</div>`
+    const readyHtml =
+      readyTasks.length === 0
+        ? `<p class="muted">暂无等待派发的就绪任务。</p>`
+        : `<div class="row-inline">${readyTasks
+            .map(
+              (t) => `<button class="pill pill-ready" style="background:transparent;cursor:pointer" data-action="select-node" data-run="${esc(t.runId)}" data-task="${esc(t.taskId)}">${esc(t.title)} (${esc(t.runId)}) → 去派发</button>`
+            )
+            .join('')}</div>`
+
+    orchAndReadyHtml = `
+      ${runsHtml}
+      <div class="card" id="section-ready">
+        <div class="card-header">
+          <h2 class="card-title">就绪队列（Ready）</h2>
+          <div class="row-inline" style="gap:6px">
+            <span class="pill pill-ready">${readyTasks.length} 项就绪</span>
+            <button class="btn btn-secondary btn-xs" data-action="toggle-lazy-orch">收起 ▴</button>
+          </div>
+        </div>
+        ${readyHtml}
+      </div>
+    `
+  }
 
   el.innerHTML = `
     ${renderPlannerCard(snap)}
@@ -2214,14 +2522,7 @@ function renderBoard() {
     </div>
     ${renderBotRosterSection(snap)}
     ${alertsHtml}
-    ${runsHtml}
-    <div class="card" id="section-ready">
-      <div class="card-header">
-        <h2 class="card-title">就绪队列（Ready）</h2>
-        <span class="pill pill-ready">${readyTasks.length} 项就绪</span>
-      </div>
-      ${readyHtml}
-    </div>
+    ${orchAndReadyHtml}
   `
 
   scheduleDagRedraw()
@@ -2466,7 +2767,13 @@ function renderUsage() {
   const usage = state.snapshot?.usage
   const policy = state.snapshot?.policy ?? {}
   if (!usage) {
-    el.innerHTML = `<div class="card"><p class="muted">暂无 Token 统计数据。</p></div>`
+    el.innerHTML = `<div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Token 用量监控</h2>
+        <button class="btn btn-secondary btn-xs" id="btn-usage-rescan">${state.lazy.usageLoading ? '正在扫描…' : '立即扫描'}</button>
+      </div>
+      <p class="muted">${state.lazy.usageLoading ? '正在按需扫描本机各 Agent Token 用量日志，请稍候…' : '暂无缓存的 Token 统计数据，点击右上角「立即扫描」按需加载。'}</p>
+    </div>`
     return
   }
 
@@ -2695,7 +3002,7 @@ function renderUsage() {
       <div class="card-header">
         <div>
           <h2 class="card-title">各 Agent Token 消耗（5 小时 / 7 天滚动周期）</h2>
-          <span class="muted">数据更新时间：${esc(new Date(usage.updatedAt).toLocaleString())} · 当前窗扫描会话：${usage.sessionCount} · 当前窗总量：<strong>${formatTokens(grandTotal)}</strong></span>
+          <span class="muted">${state.lazy.usageLoading ? '正在后台刷新最新用量日志… · ' : ''}数据更新时间：${esc(new Date(usage.updatedAt).toLocaleString())} · 当前窗扫描会话：${usage.sessionCount} · 当前窗总量：<strong>${formatTokens(grandTotal)}</strong></span>
         </div>
         <div class="row-inline">
           ${windows
@@ -2703,7 +3010,7 @@ function renderUsage() {
               (w) => `<button class="btn ${state.usageWindow === w.id ? '' : 'btn-secondary'} btn-xs" data-window="${w.id}">${w.label}</button>`
             )
             .join('')}
-          <button class="btn btn-secondary btn-xs" id="btn-usage-rescan">重新扫描</button>
+          <button class="btn btn-secondary btn-xs" id="btn-usage-rescan">${state.lazy.usageLoading ? '扫描中…' : '重新扫描'}</button>
         </div>
       </div>
       ${agentCardsHtml}
@@ -2955,10 +3262,11 @@ function renderAll() {
   document.querySelectorAll('.view').forEach((v) => {
     v.classList.toggle('active', v.id === `view-${state.activeTab}`)
   })
-  renderBoard()
-  renderArtifacts()
-  renderUsage()
-  renderPolicy()
+  // Only render the currently visible tab to avoid unnecessary DOM/SVG work on hidden views
+  if (state.activeTab === 'board') renderBoard()
+  else if (state.activeTab === 'artifacts') renderArtifacts()
+  else if (state.activeTab === 'usage') renderUsage()
+  else if (state.activeTab === 'policy') renderPolicy()
 }
 
 function collectRolesFromDom() {
@@ -3039,23 +3347,34 @@ document.addEventListener('click', async (ev) => {
       const workspaceId = jumpEl.dataset.openWsId || ''
       const workspacePath = jumpEl.dataset.openWsPath || ''
       const terminalId = jumpEl.dataset.openTerminalId || ''
+      const sessionId = jumpEl.dataset.openSessionId || ''
+      const sessionTitle = jumpEl.dataset.openSessionTitle || ''
+      const targetMode = jumpEl.dataset.openMode || (sessionId ? 'session' : 'default')
       const label = jumpEl.dataset.openName || botId || '会话'
+      const pop = document.getElementById('session-popover')
+      if (pop) pop.classList.add('hidden')
       if (botId.startsWith('custom-')) {
         showToast(`「${label}」为自定义规划框图，点击「安全落盘应用」即可下发到实际 Bot 任务`)
         return
       }
-      showToast(`正在跳转到「${label}」的会话…`)
+      const targetLabel = targetMode === 'session' && sessionTitle ? `${label} · ${sessionTitle}` : `${label} 默认会话`
+      showToast(`正在跳转到「${targetLabel}」…`)
       try {
-        const payload = {}
+        const payload = { targetMode }
         if (botId) payload.botId = botId
         if (workspaceId) payload.workspaceId = workspaceId
         if (workspacePath) payload.workspacePath = workspacePath
         if (terminalId) payload.terminalId = terminalId
+        if (targetMode === 'session' && sessionId) payload.sessionId = sessionId
         const res = await callWorker('warroom.openBotSession', payload)
         if (res?.ok) {
-          showToast(`已跳转到「${label}」`)
+          const hint =
+            targetMode === 'session' && res.method === 'host_workspace_open'
+              ? `已打开「${label}」工作区（当前 Orca Host 未暴露独立会话聚焦接口，请在标签中查看「${sessionTitle || sessionId}」）`
+              : `已跳转到「${targetLabel}」`
+          showToast(hint)
         } else {
-          showToast(`无法自动跳转「${label}」：${res?.error || '请在 Orca 左侧栏直接点击'}`)
+          showToast(`无法自动跳转「${targetLabel}」：${res?.error || '请在 Orca 左侧栏直接点击'}`)
         }
       } catch (err) {
         showToast(`跳转失败：${err?.message || String(err)}`)
@@ -3081,15 +3400,42 @@ document.addEventListener('click', async (ev) => {
   if (target.dataset.tab) {
     state.activeTab = target.dataset.tab
     renderAll()
-    if (state.activeTab === 'artifacts' && state.artifactWorkspacePath) {
-      await loadWorkspaceTasks(state.artifactWorkspacePath)
+    await ensureTabDataLoaded(state.activeTab)
+    return
+  }
+
+  if (target.dataset.action === 'toggle-lazy-alerts') {
+    state.lazy.alertsExpanded = !state.lazy.alertsExpanded
+    renderBoard()
+    if (state.lazy.alertsExpanded && state.snapshot?.lazyMeta?.usageStale) {
+      await loadUsageLazy({ window: state.usageWindow, force: false })
     }
+    return
+  }
+
+  if (target.dataset.action === 'toggle-lazy-orch') {
+    state.lazy.orchExpanded = !state.lazy.orchExpanded
+    renderBoard()
+    if (state.lazy.orchExpanded && !state.lazy.orchLoaded) {
+      await loadOrchestrationLazy({ force: false })
+    }
+    return
+  }
+
+  if (target.dataset.action === 'refresh-lazy-orch') {
+    await loadOrchestrationLazy({ force: true })
     return
   }
 
   if (target.dataset.jump) {
     state.activeTab = 'board'
-    renderAll()
+    if (target.dataset.jump === 'ready') {
+      state.lazy.orchExpanded = true
+      renderAll()
+      if (!state.lazy.orchLoaded) await loadOrchestrationLazy({ force: false })
+    } else {
+      renderAll()
+    }
     document.getElementById(`section-${target.dataset.jump}`)?.scrollIntoView({ behavior: 'smooth' })
     return
   }
@@ -3443,7 +3789,12 @@ document.addEventListener('click', async (ev) => {
         ? `已创建产物目录 ${res.artifactInfo?.relativeDir ?? ''}，并同步 Run ${res.runId ?? '(CLI 未连接)'}`
         : `已初始化统一产物目录：${res.artifactInfo?.relativeDir}`
     )
-    await refreshSnapshot()
+    if (createInOrca) {
+      state.lazy.orchExpanded = true
+      await Promise.all([refreshSnapshot(), loadOrchestrationLazy({ force: true })])
+    } else {
+      await refreshSnapshot()
+    }
     return
   }
 
@@ -3512,7 +3863,7 @@ document.addEventListener('click', async (ev) => {
       artifactTaskId: artTask
     })
     showToast(res?.ok ? '已派发节点执行并写入交接日志' : `派发失败：${res?.error || '未知错误'}`)
-    await refreshSnapshot()
+    await Promise.all([refreshSnapshot(), loadOrchestrationLazy({ force: true })])
     return
   }
 
@@ -3548,7 +3899,8 @@ document.addEventListener('click', async (ev) => {
     })
     state.insertTargetRunId = null
     showToast(res?.ok ? '已动态插入新角色节点' : `插入失败：${res?.error || 'CLI 未连接'}`)
-    await refreshSnapshot()
+    state.lazy.orchExpanded = true
+    await Promise.all([refreshSnapshot(), loadOrchestrationLazy({ force: true })])
     return
   }
 
@@ -3660,8 +4012,24 @@ document.addEventListener('click', async (ev) => {
     return
   }
 
-  if (target.id === 'btn-refresh' || target.id === 'btn-usage-rescan') {
-    await refreshSnapshot({ forceUsage: true })
+  if (target.id === 'btn-usage-rescan') {
+    await loadUsageLazy({ window: state.usageWindow, force: true })
+    return
+  }
+
+  if (target.id === 'btn-refresh') {
+    if (state.activeTab === 'usage') {
+      await loadUsageLazy({ window: state.usageWindow, force: true })
+    } else if (state.activeTab === 'artifacts') {
+      await refreshSnapshot({ mode: 'core' })
+      if (state.artifactWorkspacePath) await loadWorkspaceTasks(state.artifactWorkspacePath)
+    } else if (state.activeTab === 'policy') {
+      await Promise.all([refreshSnapshot({ mode: 'core' }), loadInstalledAgentsLazy({ force: true })])
+    } else {
+      await refreshSnapshot({ mode: 'core' })
+      if (state.lazy.orchExpanded) void loadOrchestrationLazy({ force: true })
+      if (state.lazy.alertsExpanded) void loadUsageLazy({ window: state.usageWindow, force: false, silent: true })
+    }
     return
   }
 
@@ -3672,7 +4040,7 @@ document.addEventListener('click', async (ev) => {
     } else if (target.dataset.window === 'today') {
       state.usageChartRange = '1d'
     }
-    await refreshSnapshot({ forceUsage: true })
+    await loadUsageLazy({ window: state.usageWindow, force: false })
     return
   }
 
@@ -3850,7 +4218,7 @@ function showAgentPopover(anchorEl) {
     <div class="agent-popover-list">
       ${
         list.length === 0
-          ? `<div class="muted">暂未发现本地 Agent。</div>`
+          ? `<div class="muted">${state.lazy.usageLoading || state.lazy.agentsLoading ? '正在按需检测本地 Agent 与 Token 用量…' : '暂未发现本地 Agent。'}</div>`
           : list
               .map((a) => {
                 const rem5h = a.remainingPercent5h != null ? a.remainingPercent5h : a.usedPercent5h != null ? Math.max(0, 100 - a.usedPercent5h) : null
@@ -3918,6 +4286,7 @@ document.getElementById('cli-badge')?.addEventListener('click', () => {
   const pop = document.getElementById('agent-popover')
   if (pop) pop.classList.add('hidden')
   renderAll()
+  void ensureTabDataLoaded('usage')
 })
 
 document.addEventListener('mouseover', (ev) => {
@@ -3925,6 +4294,12 @@ document.addEventListener('mouseover', (ev) => {
   const badge = ev.target.closest('#cli-badge.has-agent-popover')
   if (badge) {
     showAgentPopover(badge)
+    if (!state.lazy.agentsLoaded || state.snapshot?.lazyMeta?.usageStale) {
+      void loadUsageLazy({ window: state.usageWindow, force: false, silent: true }).then(() => {
+        const pop = document.getElementById('agent-popover')
+        if (pop && !pop.classList.contains('hidden')) showAgentPopover(badge)
+      })
+    }
     return
   }
   if (ev.target.closest('#agent-popover')) {
@@ -3999,10 +4374,19 @@ document.addEventListener('mouseover', (ev) => {
 
   const pop = ensureSessionPopover()
   const st = String(sess.status ?? '').toLowerCase()
-  const isRun = sess.running || ['running', 'working', 'generating'].includes(st)
-  const isBlk = ['blocked', 'waiting', 'needs_input'].includes(st)
-  const pillCls = isBlk ? 'pill-danger' : isRun ? 'pill-running' : 'pill-muted'
-  const pillLabel = isBlk ? '等待处理' : isRun ? '进行中' : '空闲 / 已完成'
+  const isBlk = isBlockedStatus(st) || Boolean(sess.isQuotaExhausted)
+  const isUnread = Boolean(sess.unread)
+  const isRun = Boolean(sess.running) || ['running', 'working', 'generating'].includes(st)
+  const pillCls = isBlk ? 'pill-danger' : isUnread ? 'pill-warn' : isRun ? 'pill-running' : 'pill-muted'
+  const pillLabel = isBlk
+    ? sess.isQuotaExhausted
+      ? '阻塞 · Token 耗尽'
+      : '阻塞 · 待处理'
+    : isUnread
+      ? '未读回复'
+      : isRun
+        ? '进行中'
+        : '空闲 / 已完成'
   const rel = formatRelativeTime(sess.updatedAt)
 
   pop.innerHTML = `
@@ -4019,6 +4403,7 @@ document.addEventListener('mouseover', (ev) => {
       <span>${sess.totalTokens > 0 ? `${formatTokens(sess.totalTokens)} tok` : '0 tok'}${sess.turns > 0 ? ` · ${sess.turns} 轮` : ''}${rel ? ` · ${esc(rel)}` : ''}</span>
     </div>
     <div class="session-popover-task">${esc(sess.title || '暂无任务摘要')}</div>
+    <div class="muted" style="font-size:10.5px;margin-top:6px">点击方块精准跳转到此会话 ↗</div>
   `
   pop.classList.remove('hidden')
 

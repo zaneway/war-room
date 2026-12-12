@@ -180,12 +180,26 @@ test('Phase 3: Worker discovers Orca Bots, audits SOUL.md size, surfaces unreadI
 
   try {
     await activate(orca)
+    assert.ok(handlers.has('warroom.loadOrchestration'))
+    assert.ok(handlers.has('warroom.loadInstalledAgents'))
+    assert.ok(handlers.has('warroom.loadUsage'))
+
     const snap = await handlers.get('warroom.getSnapshot')({ window: 'today' })
+    assert.equal(snap.lazyMeta?.mode, 'core')
     assert.equal(snap.triage.unreadItems.length, 1)
     assert.equal(snap.triage.unreadItems[0].name, '软件工程负责人')
     assert.equal(snap.botHealth.length, 1)
     assert.equal(snap.botHealth[0].botId, 'bot-8')
     assert.equal(snap.botHealth[0].soulWarn, true)
+    assert.equal(snap.botHealth[0].isRunning, false)
+
+    // Verify mutation invalidates 2.5s snapshot cache immediately
+    await handlers.get('warroom.saveTopology')({
+      topology: { customEdges: [{ from: 'bot-8', to: 'bot-9' }] }
+    })
+    const snapAfterSave = await handlers.get('warroom.getSnapshot')({ window: 'today' })
+    assert.equal(snapAfterSave.topology.customEdges.length, 1)
+    assert.equal(snapAfterSave.topology.customEdges[0].to, 'bot-9')
 
     const syncRes = await handlers.get('warroom.syncRolesFromBots')({})
     assert.equal(syncRes.ok, true)

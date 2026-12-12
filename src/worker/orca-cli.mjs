@@ -354,9 +354,12 @@ export async function pauseOrResumeBot({ botId, botName, botPath, currentTask, p
  * Open and focus a Bot's chat session (or workspace/terminal) in the Orca desktop window
  * via CLI fallbacks when Host API is unavailable.
  */
-export async function openBotSessionCli({ botId, workspaceId, workspacePath, terminalId }, options = {}) {
+export async function openBotSessionCli(
+  { botId, workspaceId, workspacePath, terminalId, sessionId, targetMode = 'default' },
+  options = {}
+) {
   const attempts = []
-  const cliOpts = { timeoutMs: 4500, ...options }
+  const cliOpts = { timeoutMs: 3500, ...options }
 
   if (terminalId) {
     const termRes = await runOrcaJson(['terminal', 'switch', '--terminal', String(terminalId)], cliOpts)
@@ -364,6 +367,25 @@ export async function openBotSessionCli({ botId, workspaceId, workspacePath, ter
       return { ok: true, method: 'terminal_switch', terminalId: String(terminalId) }
     }
     attempts.push(`terminal switch: ${termRes.error}`)
+  }
+
+  if (targetMode === 'session' && sessionId) {
+    const focusRes = await runOrcaJson(['agent', 'focus', String(sessionId)], cliOpts)
+    if (focusRes.ok) {
+      return { ok: true, method: 'agent_focus_cli', sessionId: String(sessionId) }
+    }
+    attempts.push(`agent focus: ${focusRes.error}`)
+
+    if (botId) {
+      const openChatRes = await runOrcaJson(
+        ['bot', 'chats', 'open', String(sessionId), '--bot', botId, '--focus'],
+        cliOpts
+      )
+      if (openChatRes.ok) {
+        return { ok: true, method: 'bot_chats_open_exact', sessionId: String(sessionId) }
+      }
+      attempts.push(`bot chats open exact: ${openChatRes.error}`)
+    }
   }
 
   if (workspaceId) {
@@ -389,7 +411,10 @@ export async function openBotSessionCli({ botId, workspaceId, workspacePath, ter
     const chatsRes = await runOrcaJson(['bot', 'chats', '--bot', botId], cliOpts)
     if (chatsRes.ok) {
       const chats = extractArray(chatsRes.data, ['chats', 'items', 'result'])
-      const targetChat = chats.find((c) => c?.active || c?.isHome || c?.home) ?? chats[0]
+      const targetChat =
+        (sessionId && chats.find((c) => String(c?.id ?? c?.chatId ?? c?.sessionId ?? '') === String(sessionId))) ||
+        chats.find((c) => c?.isHome || c?.home || c?.active) ||
+        chats[0]
       const chatId = targetChat?.id ?? targetChat?.chatId ?? targetChat?.sessionId ?? null
       if (chatId) {
         const openRes = await runOrcaJson(

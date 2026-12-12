@@ -162,20 +162,36 @@ async function readTeamMemberBotIds(botPath) {
   return []
 }
 
-async function auditBotWorkspace(bot, policy) {
+const BOT_STATIC_AUDIT_TTL_MS = 60000
+const botStaticAuditCache = new Map()
+
+async function auditBotWorkspace(bot, policy, { force = false } = {}) {
   const botPath = String(bot.path ?? '')
   const botId = botPath ? path.basename(botPath) : String(bot.id ?? 'bot')
   const name = bot.displayName ?? bot.name ?? botId
-  const [soulBytes, memoryBytes, avatarDataUrl] = botPath
-    ? await Promise.all([
+
+  let staticAudit = null
+  if (botPath) {
+    const cached = botStaticAuditCache.get(botPath)
+    if (!force && cached && Date.now() - cached.at < BOT_STATIC_AUDIT_TTL_MS) {
+      staticAudit = cached.data
+    } else {
+      const [soulBytes, memoryBytes, avatarDataUrl] = await Promise.all([
         safeFileBytes(path.join(botPath, 'SOUL.md')),
         safeFileBytes(path.join(botPath, 'MEMORY.md')),
         readBotAvatarDataUrl(botPath)
       ])
-    : [0, 0, null]
+      const isTeamGroup = isTeamGroupWorkspace(botId, name, soulBytes)
+      const memberBotIds = isTeamGroup ? await readTeamMemberBotIds(botPath) : []
+      staticAudit = { soulBytes, memoryBytes, avatarDataUrl, isTeamGroup, memberBotIds }
+      botStaticAuditCache.set(botPath, { at: Date.now(), data: staticAudit })
+    }
+  } else {
+    const isTeamGroup = isTeamGroupWorkspace(botId, name, 0)
+    staticAudit = { soulBytes: 0, memoryBytes: 0, avatarDataUrl: null, isTeamGroup, memberBotIds: [] }
+  }
 
-  const isTeamGroup = isTeamGroupWorkspace(botId, name, soulBytes)
-  const memberBotIds = isTeamGroup ? await readTeamMemberBotIds(botPath) : []
+  const { soulBytes, memoryBytes, avatarDataUrl, isTeamGroup, memberBotIds } = staticAudit
   const soulEstTokens = Math.round(soulBytes / 3)
   const memoryEstTokens = Math.round(memoryBytes / 3)
   const soulWarnThreshold = Number(policy?.soulWarnTokens ?? 2000)
@@ -307,31 +323,175 @@ export default async function activate(orca) {
 
   const SNAPSHOT_TTL_MS = 2500
   const INSTALLED_AGENTS_TTL_MS = 60000
+  const ORCH_TTL_MS = 15000
   let cachedInstalledAgents = null
   let cachedInstalledAgentsAt = 0
+  let inFlightInstalledAgents = null
+  let cachedOrchRes = null
+  let cachedOrchAt = 0
+  let inFlightOrch = null
+  let inFlightUsage = new Map()
+  let cachedUsage = null
   let lastSnapshot = null
   let lastSnapshotAt = 0
-  let lastSnapshotWindow = null
+  let lastSnapshotKey = null
+  let lastSessionContext = null
   const inFlightSnapshots = new Map()
+
+  const invalidateCaches = ({ snapshot = true, orch = false, staticAudit = false } = {}) => {
+    if (snapshot) {
+      lastSnapshotAt = 0
+      lastSnapshotKey = null
+    }
+    if (orch) {
+      cachedOrchAt = 0
+    }
+    if (staticAudit) {
+      botStaticAuditCache.clear()
+    }
+  }
 
   const getInstalledAgentsCached = async (force = false) => {
     if (!force && cachedInstalledAgents && Date.now() - cachedInstalledAgentsAt < INSTALLED_AGENTS_TTL_MS) {
       return cachedInstalledAgents
     }
-    const res = await listInstalledAgents({ timeoutMs: 4000 })
-    if (res.ok || !cachedInstalledAgents) {
-      cachedInstalledAgents = res
-      cachedInstalledAgentsAt = Date.now()
-    }
-    return cachedInstalledAgents
+    if (!force && inFlightInstalledAgents) return inFlightInstalledAgents
+    const p = listInstalledAgents({ timeoutMs: 4000 })
+      .then((res) => {
+        if (res.ok || !cachedInstalledAgents) {
+          cachedInstalledAgents = res
+          cachedInstalledAgentsAt = Date.now()
+        }
+        return cachedInstalledAgents
+      })
+      .finally(() => {
+        inFlightInstalledAgents = null
+      })
+    inFlightInstalledAgents = p
+    return p
   }
 
-  const buildSnapshotInner = async ({ window = 'today', forceUsage = false } = {}) => {
+  const getOrchestrationCached = async (force = false) => {
+    if (!force && cachedOrchRes && Date.now() - cachedOrchAt < ORCH_TTL_MS) {
+      return cachedOrchRes
+    }
+    if (!force && inFlightOrch) return inFlightOrch
+    const p = fetchOrchestrationState({ timeoutMs: 4000 })
+      .then((res) => {
+        if (res.ok || !cachedOrchRes) {
+          cachedOrchRes = res
+          cachedOrchAt = Date.now()
+        }
+        return cachedOrchRes
+      })
+      .finally(() => {
+        inFlightOrch = null
+      })
+    inFlightOrch = p
+    return p
+  }
+
+  const normalizeOrchestrationRuns = (orchRes, overrides, policy) => {
+    const runs = (orchRes?.runs ?? []).map((run) => {
+      const workerByTask = new Map(
+        (run.workers ?? []).map((w) => [String(w.taskId ?? w.id), w])
+      )
+      const edgeDepsByTo = new Map()
+      for (const e of run.edges ?? []) {
+        const from =
+          e?.from ??
+          e?.source ??
+          e?.fromTaskId ??
+          e?.from_task_id ??
+          e?.dependsOnTaskId ??
+          e?.depends_on_task_id
+        const to = e?.to ?? e?.target ?? e?.toTaskId ?? e?.to_task_id ?? e?.taskId ?? e?.task_id
+        if (from && to && String(from) !== String(to)) {
+          if (!edgeDepsByTo.has(String(to))) edgeDepsByTo.set(String(to), new Set())
+          edgeDepsByTo.get(String(to)).add(String(from))
+        }
+      }
+
+      const nodes = (run.tasks ?? []).map((task) => {
+        const taskId = String(task.id ?? task.taskId ?? '')
+        const worker = workerByTask.get(taskId)
+        const override = overrides[`${run.id}:${taskId}`] ?? {}
+        const rawStatus = String(worker?.status ?? task.status ?? 'pending').toLowerCase()
+        const { dependsOn: taskDeps, parentTaskId } = extractTaskDependencies(task)
+        const mergedDeps = new Set(taskDeps)
+        for (const extraDep of edgeDepsByTo.get(taskId) ?? []) {
+          mergedDeps.add(extraDep)
+        }
+        const dependsOn = Array.from(mergedDeps)
+
+        let state = 'pending'
+        if (override.skipped) state = 'skipped'
+        else if (rawStatus === 'blocked' || rawStatus === 'waiting') state = 'blocked'
+        else if (rawStatus === 'running' || rawStatus === 'in_progress' || rawStatus === 'dispatched') state = 'running'
+        else if (rawStatus === 'ready' || rawStatus === 'queued') state = 'ready'
+        else if (rawStatus === 'completed' || rawStatus === 'succeeded' || rawStatus === 'done') state = 'done'
+
+        const workSummary = String(
+          worker?.summary ??
+            worker?.statusText ??
+            task.summary ??
+            task.description ??
+            task.spec ??
+            ''
+        ).trim()
+
+        return {
+          taskId,
+          title: String(task.title ?? task.spec?.slice(0, 48) ?? taskId),
+          spec: String(task.spec ?? ''),
+          workSummary,
+          assignee: task.botName ?? task.assignee ?? worker?.botName ?? worker?.title ?? null,
+          waitingReason: worker?.waitingReason ?? task.waitingReason ?? task.blockedReason ?? null,
+          roleId: task.roleId ?? override.roleId ?? null,
+          agentId: override.agentId ?? worker?.agent ?? task.agent ?? null,
+          model: override.model ?? worker?.model ?? null,
+          effort: override.effort ?? worker?.effort ?? null,
+          dependsOn,
+          parentTaskId,
+          state,
+          humanGate: Boolean(override.humanGate ?? policy.requireHumanGateByDefault),
+          skipped: Boolean(override.skipped)
+        }
+      })
+
+      const readyNodes = nodes.filter((n) => n.state === 'ready' && !n.skipped)
+      const nextNode = readyNodes[0] ?? nodes.find((n) => n.state === 'pending' && !n.skipped) ?? null
+
+      return {
+        id: run.id,
+        objective: run.objective,
+        status: run.status,
+        nodes,
+        nextNodeId: nextNode?.taskId ?? null,
+        nextNodeTitle: nextNode?.title ?? null
+      }
+    })
+
+    const readyTasks = runs.flatMap((r) =>
+      r.nodes
+        .filter((n) => n.state === 'ready')
+        .map((n) => ({ runId: r.id, runObjective: r.objective, ...n }))
+    )
+
+    return { runs, readyTasks }
+  }
+
+  const buildSnapshotInner = async ({ window = 'today', forceUsage = false, mode = 'core', prefetchedUsage = null } = {}) => {
+    const isFull = mode === 'full' || forceUsage
     const [workspacesRes, sessionsRes, installedRes, orchRes, roles, policy, overrides, topology] = await Promise.all([
       safeHostCall('workspace.list', { includeStatus: true }),
       safeHostCall('agent.listSessions', { limit: 200 }),
-      getInstalledAgentsCached(forceUsage),
-      fetchOrchestrationState({ timeoutMs: 4000 }),
+      isFull
+        ? getInstalledAgentsCached(forceUsage)
+        : Promise.resolve(cachedInstalledAgents ?? { ok: false, agents: [], lazy: true }),
+      isFull
+        ? getOrchestrationCached(forceUsage)
+        : Promise.resolve(cachedOrchRes ?? { ok: false, runs: [], lazy: true }),
       getRoles(),
       getPolicy(),
       getOverrides(),
@@ -369,7 +529,7 @@ export default async function activate(orca) {
           return { workspace: ws, agents: list }
         })
       ),
-      Promise.all(discoveredBots.map((bot) => auditBotWorkspace(bot, policy)))
+      Promise.all(discoveredBots.map((bot) => auditBotWorkspace(bot, policy, { force: forceUsage })))
     ])
 
     const wsById = new Map(workspaces.map((w) => [w.workspaceId ?? w.id, w]))
@@ -388,11 +548,17 @@ export default async function activate(orca) {
           sessionToBot[s.sessionId] = ws.displayName ?? ws.name ?? path.basename(ws.path)
         }
         const sTs = Number(new Date(s.updatedAt ?? s.createdAt ?? 0).getTime()) || 0
+        const sStatus = String(s.status ?? s.state ?? (s.running ? 'running' : 'idle')).toLowerCase()
+        const sReason = String(s.error ?? s.waitingReason ?? s.blockedReason ?? s.stopReason ?? s.message ?? '').trim()
         const item = {
           sessionId: String(s.sessionId),
           title: String(s.title ?? '').trim(),
           ts: sTs,
           running: Boolean(s.running),
+          unread: Boolean(s.unread ?? s.hasUnread),
+          terminalId: s.terminalId ?? null,
+          status: sStatus,
+          reason: sReason || null,
           agentKind: s.agent ?? s.agentKind ?? null,
           model: s.model ?? null
         }
@@ -406,7 +572,25 @@ export default async function activate(orca) {
     }
 
     const QUOTA_EXHAUSTED_RE =
-      /(rate[\s_-]?limit|quota|usage[\s_-]?limit|token[\s_-]?limit|credit|429|exhausted|exceeded|out of.*(token|quota|limit)|额度|配额|耗尽|用完|上限|限流)/i
+      /(hit your.*limit|rate[\s_-]?limit|quota|usage[\s_-]?limit|token[\s_-]?limit|credit balance|insufficient_quota|too many requests|\b429\b|exhausted|exceeded|limit resets|you'?ve reached.*limit|out of.*(token|quota|limit|usage)|额度|配额|耗尽|用完|上限|限流)/i
+    const normalizeAgentKey = (raw) => {
+      const s = String(raw ?? '').toLowerCase().trim()
+      if (!s) return ''
+      if (s.includes('claude')) return 'claude'
+      if (s.includes('codex') || s.includes('openai')) return 'codex'
+      if (s.includes('gemini') || s.includes('google')) return 'gemini'
+      if (s.includes('opencode')) return 'opencode'
+      if (s.includes('antigravity') || s === 'agy') return 'antigravity'
+      return s
+    }
+    const inferAgentFromModel = (model) => {
+      const m = String(model ?? '').toLowerCase()
+      if (!m) return ''
+      if (m.includes('claude') || m.includes('sonnet') || m.includes('opus') || m.includes('haiku')) return 'claude'
+      if (m.includes('codex') || m.includes('gpt-') || /^o[134](-|$)/.test(m)) return 'codex'
+      if (m.includes('gemini')) return 'gemini'
+      return ''
+    }
     const isBlockedState = (st) =>
       [
         'blocked',
@@ -523,85 +707,7 @@ export default async function activate(orca) {
       })
       .sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0))
 
-    const runs = (orchRes.runs ?? []).map((run) => {
-      const workerByTask = new Map(
-        (run.workers ?? []).map((w) => [String(w.taskId ?? w.id), w])
-      )
-      const edgeDepsByTo = new Map()
-      for (const e of run.edges ?? []) {
-        const from = e?.from ?? e?.source ?? e?.fromTaskId ?? e?.from_task_id ?? e?.dependsOnTaskId ?? e?.depends_on_task_id
-        const to = e?.to ?? e?.target ?? e?.toTaskId ?? e?.to_task_id ?? e?.taskId ?? e?.task_id
-        if (from && to && String(from) !== String(to)) {
-          if (!edgeDepsByTo.has(String(to))) edgeDepsByTo.set(String(to), new Set())
-          edgeDepsByTo.get(String(to)).add(String(from))
-        }
-      }
-
-      const nodes = (run.tasks ?? []).map((task) => {
-        const taskId = String(task.id ?? task.taskId ?? '')
-        const worker = workerByTask.get(taskId)
-        const override = overrides[`${run.id}:${taskId}`] ?? {}
-        const rawStatus = String(worker?.status ?? task.status ?? 'pending').toLowerCase()
-        const { dependsOn: taskDeps, parentTaskId } = extractTaskDependencies(task)
-        const mergedDeps = new Set(taskDeps)
-        for (const extraDep of edgeDepsByTo.get(taskId) ?? []) {
-          mergedDeps.add(extraDep)
-        }
-        const dependsOn = Array.from(mergedDeps)
-
-        let state = 'pending'
-        if (override.skipped) state = 'skipped'
-        else if (rawStatus === 'blocked' || rawStatus === 'waiting') state = 'blocked'
-        else if (rawStatus === 'running' || rawStatus === 'in_progress' || rawStatus === 'dispatched') state = 'running'
-        else if (rawStatus === 'ready' || rawStatus === 'queued') state = 'ready'
-        else if (rawStatus === 'completed' || rawStatus === 'succeeded' || rawStatus === 'done') state = 'done'
-
-        const workSummary = String(
-          worker?.summary ??
-            worker?.statusText ??
-            task.summary ??
-            task.description ??
-            task.spec ??
-            ''
-        ).trim()
-
-        return {
-          taskId,
-          title: String(task.title ?? task.spec?.slice(0, 48) ?? taskId),
-          spec: String(task.spec ?? ''),
-          workSummary,
-          assignee: task.botName ?? task.assignee ?? worker?.botName ?? worker?.title ?? null,
-          waitingReason: worker?.waitingReason ?? task.waitingReason ?? task.blockedReason ?? null,
-          roleId: task.roleId ?? override.roleId ?? null,
-          agentId: override.agentId ?? worker?.agent ?? task.agent ?? null,
-          model: override.model ?? worker?.model ?? null,
-          effort: override.effort ?? worker?.effort ?? null,
-          dependsOn,
-          parentTaskId,
-          state,
-          humanGate: Boolean(override.humanGate ?? policy.requireHumanGateByDefault),
-          skipped: Boolean(override.skipped)
-        }
-      })
-
-      const readyNodes = nodes.filter((n) => n.state === 'ready' && !n.skipped)
-      const nextNode = readyNodes[0] ?? nodes.find((n) => n.state === 'pending' && !n.skipped) ?? null
-
-      return {
-        id: run.id,
-        objective: run.objective,
-        status: run.status,
-        nodes,
-        nextNodeId: nextNode?.taskId ?? null,
-        nextNodeTitle: nextNode?.title ?? null
-      }
-    })
-
-    const readyTasks = runs.flatMap((r) =>
-      r.nodes
-        .filter((n) => n.state === 'ready')
-        .map((n) => ({ runId: r.id, runObjective: r.objective, ...n }))
-    )
+    const { runs, readyTasks } = normalizeOrchestrationRuns(orchRes, overrides, policy)
 
     const botTeamMap = {}
     const teamEntries = botHealth.filter((b) => b.isTeamGroup)
@@ -628,14 +734,25 @@ export default async function activate(orca) {
       }
     }
 
-    let usage = await readJson(STORAGE_KEYS.USAGE_CACHE, null)
+    lastSessionContext = {
+      workspaces,
+      sessionToBot,
+      sessionToWorkspaceId,
+      botTeamMap
+    }
+
+    const USAGE_STALE_MS = 30000
+    let usage = prefetchedUsage ?? (cachedUsage && cachedUsage.window === window ? cachedUsage : null) ?? (await readJson(STORAGE_KEYS.USAGE_CACHE, null))
+    const usageAgeMs = usage?.updatedAt ? Date.now() - Date.parse(usage.updatedAt) : Infinity
     const hasEnhancedUsage = Boolean(
       usage &&
         Array.isArray(usage.byAgent) &&
         usage.timeSeries?.['1d'] &&
         (usage.byAgent.length === 0 || Object.prototype.hasOwnProperty.call(usage.byAgent[0], 'remainingPercent5h'))
     )
-    if (forceUsage || !usage || !hasEnhancedUsage || usage.window !== window) {
+    const usageNeedsRefresh =
+      forceUsage || !usage || !hasEnhancedUsage || usage.window !== window || usageAgeMs > USAGE_STALE_MS
+    if (isFull && usageNeedsRefresh) {
       usage = await usageCollector.collect({
         installedAgents: installedRes.agents,
         workspaces,
@@ -644,7 +761,10 @@ export default async function activate(orca) {
         botTeamMap,
         window
       })
+      cachedUsage = usage
       await writeJson(STORAGE_KEYS.USAGE_CACHE, usage)
+    } else if (usage) {
+      cachedUsage = usage
     }
 
     // Enrich botHealth with live work content, per-session details, models, and unfinished status
@@ -679,6 +799,8 @@ export default async function activate(orca) {
           title: '',
           model: null,
           agentKind: null,
+          terminalId: null,
+          unread: false,
           status: 'idle',
           running: false,
           totalTokens: 0,
@@ -691,8 +813,15 @@ export default async function activate(orca) {
           title: patch.title || prev.title,
           model: patch.model || prev.model,
           agentKind: patch.agentKind || prev.agentKind,
+          terminalId: patch.terminalId || prev.terminalId || null,
+          unread: Boolean(patch.unread || prev.unread),
           running: Boolean(patch.running || prev.running),
-          status: isUnfinishedState(patch.status) ? patch.status : prev.status,
+          quotaBlocked: Boolean(patch.quotaBlocked || prev.quotaBlocked),
+          quotaErrorMessage: patch.quotaErrorMessage || prev.quotaErrorMessage || null,
+          status:
+            isBlockedState(patch.status) || isUnfinishedState(patch.status)
+              ? patch.status
+              : prev.status,
           totalTokens: Math.max(Number(patch.totalTokens) || 0, Number(prev.totalTokens) || 0),
           turns: Math.max(Number(patch.turns) || 0, Number(prev.turns) || 0),
           updatedAt: Math.max(Number(patch.updatedAt) || 0, Number(prev.updatedAt) || 0)
@@ -701,12 +830,17 @@ export default async function activate(orca) {
 
       for (const hs of hostSessionsByWsId.get(bh.workspaceId) ?? []) {
         const us = usageSessionById.get(hs.sessionId)
+        const hsQuotaErr = isQuotaPaused(hs.status, hs.reason) || Boolean(us?.quotaBlocked)
         upsertSession(hs.sessionId, {
           title: hs.title,
           model: hs.model || us?.model || null,
           agentKind: hs.agentKind || us?.agentId || null,
-          status: hs.running ? 'running' : 'idle',
+          terminalId: hs.terminalId || null,
+          unread: Boolean(hs.unread),
+          status: hsQuotaErr ? 'quota_exceeded' : hs.running ? 'running' : hs.status || 'idle',
           running: hs.running,
+          quotaBlocked: hsQuotaErr,
+          quotaErrorMessage: hs.reason || us?.quotaErrorMessage || null,
           totalTokens: us?.totalTokens ?? 0,
           turns: us?.turns ?? 0,
           updatedAt: hs.ts
@@ -720,8 +854,11 @@ export default async function activate(orca) {
           title: ag.dispatchedTask || (ag.title !== 'Agent' ? ag.title : ''),
           model: ag.model || us?.model || null,
           agentKind: ag.agentKind || us?.agentId || null,
+          terminalId: ag.terminalId || null,
           status: ag.status,
           running: ['running', 'working', 'generating'].includes(ag.status),
+          quotaBlocked: Boolean(ag.isQuotaExhausted),
+          quotaErrorMessage: ag.reason || us?.quotaErrorMessage || null,
           totalTokens: us?.totalTokens ?? 0,
           turns: us?.turns ?? 0,
           updatedAt: Date.now()
@@ -734,6 +871,9 @@ export default async function activate(orca) {
           upsertSession(us.sessionId, {
             model: us.model || null,
             agentKind: us.agentId || null,
+            status: us.quotaBlocked ? 'quota_exceeded' : undefined,
+            quotaBlocked: Boolean(us.quotaBlocked),
+            quotaErrorMessage: us.quotaErrorMessage || null,
             totalTokens: us.totalTokens ?? 0,
             turns: us.turns ?? 0,
             updatedAt: uTs
@@ -759,17 +899,25 @@ export default async function activate(orca) {
         liveAgents.find((a) => a.terminalId) ??
         null
       const activeSession = sessions.find((s) => s.running || isUnfinishedState(s.status)) ?? null
+      const mostRecentSession = sessions
+        .slice()
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] ?? null
+      if (bh.unread && mostRecentSession && !sessions.some((s) => s.unread)) {
+        mostRecentSession.unread = true
+      }
       bh.sessions = sessions
       bh.activeSessionCount = sessions.filter((s) => s.running || isUnfinishedState(s.status)).length
       bh.primaryTerminalId = primaryAgent?.terminalId ?? null
-      bh.latestWorkTitle = active?.text || activeSession?.title || latestSess?.title || sessions[0]?.title || null
+      bh.latestWorkTitle = active?.text || activeSession?.title || mostRecentSession?.title || latestSess?.title || sessions[0]?.title || null
       bh.currentTaskSummary = bh.latestWorkTitle
-      bh.latestWorkAt = activeSession?.updatedAt || latestSess?.ts || sessions[0]?.updatedAt || bh.lastActivityAt || null
-      bh.latestModel = active?.model || activeSession?.model || bh.latestModel || sessions[0]?.model || null
+      bh.latestWorkAt = activeSession?.updatedAt || mostRecentSession?.updatedAt || latestSess?.ts || sessions[0]?.updatedAt || bh.lastActivityAt || null
+      bh.latestModel = active?.model || activeSession?.model || mostRecentSession?.model || bh.latestModel || sessions[0]?.model || null
 
-      const botAgentId = activeSession?.agentKind || liveAgents[0]?.agentKind || sessions[0]?.agentKind || null
+      const botAgentId = activeSession?.agentKind || liveAgents[0]?.agentKind || mostRecentSession?.agentKind || sessions[0]?.agentKind || null
+      const normBotAgent = normalizeAgentKey(botAgentId) || inferAgentFromModel(bh.latestModel)
       const matchedAgentUsage = (usage?.byAgent ?? []).find(
         (ag) =>
+          (normBotAgent && normalizeAgentKey(ag.agentId) === normBotAgent) ||
           (botAgentId && ag.agentId === botAgentId) ||
           (bh.latestModel && [...(ag.models ?? []), ...(ag.models7d ?? [])].some((m) => m.model === bh.latestModel))
       )
@@ -777,17 +925,25 @@ export default async function activate(orca) {
         matchedAgentUsage &&
           (matchedAgentUsage.remainingPercent5h === 0 || matchedAgentUsage.remainingPercent7d === 0)
       )
+      const recentlyActive = Boolean(bh.latestWorkAt && Date.now() - bh.latestWorkAt < 2 * 3600 * 1000)
       const hasActiveOrPausedWork =
         isUnfinishedState(bh.state) ||
         bh.activeSessionCount > 0 ||
         Boolean(bh.unread) ||
+        recentlyActive ||
         String(bh.state ?? '').toLowerCase() === 'paused' ||
         Boolean(topology?.pausedBots?.[bh.botId])
       const wsRaw = wsById.get(bh.workspaceId)
       const wsReason = String(wsRaw?.status?.reason ?? wsRaw?.status?.message ?? '').trim()
+      // Only treat the Bot's MOST RECENT session as quota-blocked, never stale historical sessions
+      const sessionQuotaBlocked = Boolean(
+        mostRecentSession?.quotaBlocked ||
+          (latestSess && isQuotaPaused(latestSess.status, latestSess.reason))
+      )
       const quotaExhausted =
         Boolean(blockedAgent?.isQuotaExhausted) ||
         isQuotaPaused(bh.state, wsReason) ||
+        sessionQuotaBlocked ||
         (planExhausted && hasActiveOrPausedWork)
 
       bh.isQuotaExhausted = quotaExhausted
@@ -795,7 +951,7 @@ export default async function activate(orca) {
         quotaExhausted ||
         isBlockedState(bh.state) ||
         Boolean(blockedAgent) ||
-        sessions.some((s) => isBlockedState(s.status))
+        Boolean(mostRecentSession && isBlockedState(mostRecentSession.status))
       bh.blockReason = quotaExhausted
         ? 'Token 耗尽暂停'
         : blockedAgent?.blockReason ||
@@ -803,8 +959,18 @@ export default async function activate(orca) {
       if (bh.isBlocked && !isBlockedState(bh.state)) {
         bh.state = quotaExhausted ? 'quota_exceeded' : blockedAgent?.status || 'blocked'
       }
+      const isRunningStatus = (st) =>
+        ['running', 'working', 'generating', 'in_progress', 'dispatched'].includes(
+          String(st ?? '').toLowerCase()
+        )
+      bh.isRunning =
+        !bh.isBlocked &&
+        (isRunningStatus(bh.state) ||
+          liveAgents.some((a) => isRunningStatus(a.status)) ||
+          sessions.some((s) => Boolean(s.running) || isRunningStatus(s.status)))
       bh.hasUnfinishedTask =
         bh.isBlocked ||
+        bh.isRunning ||
         isUnfinishedState(bh.state) ||
         bh.activeSessionCount > 0 ||
         Boolean(bh.unread)
@@ -860,11 +1026,20 @@ export default async function activate(orca) {
       alerts,
       soulTemplates,
       topology,
-      installedAgents: installedRes.agents,
+      installedAgents: installedRes.agents ?? [],
       cliStatus: {
-        agentsOk: installedRes.ok,
-        orchestrationOk: orchRes.ok,
+        agentsOk: Boolean(installedRes.ok),
+        agentsLazy: Boolean(installedRes.lazy),
+        orchestrationOk: Boolean(orchRes.ok),
+        orchestrationLazy: Boolean(orchRes.lazy),
         orchestrationError: orchRes.error ?? null
+      },
+      lazyMeta: {
+        mode: isFull ? 'full' : 'core',
+        usageLoaded: Boolean(usage && hasEnhancedUsage && usage.window === window),
+        usageStale: Boolean(isFull ? false : usageNeedsRefresh),
+        orchestrationLoaded: !orchRes.lazy,
+        installedAgentsLoaded: !installedRes.lazy
       },
       roles,
       policy,
@@ -872,24 +1047,26 @@ export default async function activate(orca) {
     }
     lastSnapshot = snapshot
     lastSnapshotAt = Date.now()
-    lastSnapshotWindow = window
+    lastSnapshotKey = `${window}:${isFull ? 'full' : 'core'}`
     return snapshot
   }
 
-  const buildSnapshot = async ({ window = 'today', forceUsage = false } = {}) => {
+  const buildSnapshot = async ({ window = 'today', forceUsage = false, mode = 'core' } = {}) => {
+    const effMode = forceUsage ? 'full' : mode
+    const cacheKey = `${window}:${effMode}`
     if (
       !forceUsage &&
       lastSnapshot &&
-      lastSnapshotWindow === window &&
+      lastSnapshotKey === cacheKey &&
       Date.now() - lastSnapshotAt < SNAPSHOT_TTL_MS
     ) {
       return lastSnapshot
     }
-    const key = `${window}:${forceUsage ? '1' : '0'}`
+    const key = `${cacheKey}:${forceUsage ? '1' : '0'}`
     if (inFlightSnapshots.has(key)) {
       return inFlightSnapshots.get(key)
     }
-    const promise = buildSnapshotInner({ window, forceUsage }).finally(() => {
+    const promise = buildSnapshotInner({ window, forceUsage, mode: effMode }).finally(() => {
       inFlightSnapshots.delete(key)
     })
     inFlightSnapshots.set(key, promise)
@@ -901,14 +1078,123 @@ export default async function activate(orca) {
   orca.panels.handle('warroom.getSnapshot', async (input) => {
     return buildSnapshot({
       window: input?.window ?? 'today',
-      forceUsage: Boolean(input?.forceUsage)
+      forceUsage: Boolean(input?.forceUsage),
+      mode: input?.mode === 'full' ? 'full' : 'core'
     })
+  })
+
+  orca.panels.handle('warroom.loadOrchestration', async (input) => {
+    const force = Boolean(input?.force)
+    const [orchRes, overrides, policy] = await Promise.all([
+      getOrchestrationCached(force),
+      getOverrides(),
+      getPolicy()
+    ])
+    const { runs, readyTasks } = normalizeOrchestrationRuns(orchRes, overrides, policy)
+    if (lastSnapshot) {
+      lastSnapshot = {
+        ...lastSnapshot,
+        runs,
+        triage: { ...lastSnapshot.triage, readyTasks },
+        cliStatus: {
+          ...lastSnapshot.cliStatus,
+          orchestrationOk: Boolean(orchRes.ok),
+          orchestrationLazy: false,
+          orchestrationError: orchRes.error ?? null
+        },
+        lazyMeta: {
+          ...(lastSnapshot.lazyMeta ?? {}),
+          orchestrationLoaded: true
+        }
+      }
+    }
+    return {
+      ok: Boolean(orchRes.ok),
+      runs,
+      readyTasks,
+      orchestrationError: orchRes.error ?? null
+    }
+  })
+
+  orca.panels.handle('warroom.loadInstalledAgents', async (input) => {
+    const force = Boolean(input?.force)
+    const res = await getInstalledAgentsCached(force)
+    if (lastSnapshot) {
+      lastSnapshot = {
+        ...lastSnapshot,
+        installedAgents: res.agents ?? [],
+        cliStatus: {
+          ...lastSnapshot.cliStatus,
+          agentsOk: Boolean(res.ok),
+          agentsLazy: false
+        },
+        lazyMeta: {
+          ...(lastSnapshot.lazyMeta ?? {}),
+          installedAgentsLoaded: true
+        }
+      }
+    }
+    return {
+      ok: Boolean(res.ok),
+      agents: res.agents ?? []
+    }
+  })
+
+  orca.panels.handle('warroom.loadUsage', async (input) => {
+    const window = input?.window ?? 'today'
+    const force = Boolean(input?.force)
+    const key = `${window}:${force ? '1' : '0'}`
+    if (inFlightUsage.has(key)) return inFlightUsage.get(key)
+    const promise = (async () => {
+      const installedRes = await getInstalledAgentsCached(false)
+      if (!lastSessionContext) {
+        await buildSnapshot({ window, mode: 'core', forceUsage: false })
+      }
+      const ctx = lastSessionContext ?? {
+        workspaces: [],
+        sessionToBot: {},
+        sessionToWorkspaceId: {},
+        botTeamMap: {}
+      }
+      const usage = await usageCollector.collect({
+        installedAgents: installedRes.agents ?? [],
+        workspaces: ctx.workspaces,
+        sessionToBot: ctx.sessionToBot,
+        sessionToWorkspaceId: ctx.sessionToWorkspaceId,
+        botTeamMap: ctx.botTeamMap,
+        window
+      })
+      cachedUsage = usage
+      await writeJson(STORAGE_KEYS.USAGE_CACHE, usage)
+      // Rebuild lightweight core snapshot using freshly collected usage so botHealth/alerts/quota stay in sync
+      invalidateCaches({ snapshot: true })
+      const refreshedSnap = await buildSnapshotInner({ window, forceUsage: false, mode: 'core', prefetchedUsage: usage })
+      return {
+        ok: true,
+        usage,
+        alerts: refreshedSnap.alerts,
+        botHealth: refreshedSnap.botHealth,
+        triage: refreshedSnap.triage,
+        installedAgents: installedRes.agents ?? [],
+        cliStatus: refreshedSnap.cliStatus,
+        lazyMeta: {
+          ...(refreshedSnap.lazyMeta ?? {}),
+          usageLoaded: true,
+          usageStale: false
+        }
+      }
+    })().finally(() => {
+      inFlightUsage.delete(key)
+    })
+    inFlightUsage.set(key, promise)
+    return promise
   })
 
   orca.panels.handle('warroom.refreshUsage', async (input) => {
     const snap = await buildSnapshot({
       window: input?.window ?? 'today',
-      forceUsage: true
+      forceUsage: true,
+      mode: 'full'
     })
     return snap.usage
   })
@@ -916,6 +1202,7 @@ export default async function activate(orca) {
   orca.panels.handle('warroom.saveRoles', async (input) => {
     const roles = Array.isArray(input?.roles) ? input.roles : []
     await writeJson(STORAGE_KEYS.ROLES, roles)
+    invalidateCaches({ snapshot: true })
     return { ok: true, count: roles.length }
   })
 
@@ -946,12 +1233,14 @@ export default async function activate(orca) {
       }
     }
     await writeJson(STORAGE_KEYS.ROLES, merged)
+    invalidateCaches({ snapshot: true, staticAudit: true })
     return { ok: true, added, total: merged.length, roles: merged }
   })
 
   orca.panels.handle('warroom.savePolicy', async (input) => {
     const merged = { ...DEFAULT_POLICY_CONFIG, ...(input?.policy ?? {}) }
     await writeJson(STORAGE_KEYS.POLICY, merged)
+    invalidateCaches({ snapshot: true, staticAudit: true })
     return { ok: true, policy: merged }
   })
 
@@ -962,6 +1251,7 @@ export default async function activate(orca) {
     const key = `${runId}:${taskId}`
     overrides[key] = { ...(overrides[key] ?? {}), ...(patch ?? {}) }
     await writeJson(STORAGE_KEYS.OVERRIDES, overrides)
+    invalidateCaches({ snapshot: true, orch: true })
     return { ok: true, key, override: overrides[key] }
   })
 
@@ -1064,6 +1354,7 @@ export default async function activate(orca) {
       }
     }
 
+    invalidateCaches({ snapshot: true, orch: Boolean(runId) })
     return {
       ok: true,
       runId,
@@ -1100,6 +1391,7 @@ export default async function activate(orca) {
       title: title || `${roleObj.name}: ${objective.slice(0, 32)}`,
       spec
     })
+    if (res?.ok) invalidateCaches({ snapshot: true, orch: true })
     return { ...res, spec }
   })
 
@@ -1137,6 +1429,7 @@ export default async function activate(orca) {
         maxChars: policy.maxHandoffChars
       })
     }
+    if (res?.ok) invalidateCaches({ snapshot: true, orch: true })
     return res
   })
 
@@ -1255,6 +1548,8 @@ export default async function activate(orca) {
     let workspaceId = input?.workspaceId || null
     let workspacePath = input?.workspacePath || null
     let terminalId = input?.terminalId || null
+    const sessionId = input?.sessionId || null
+    const targetMode = input?.targetMode === 'session' || sessionId ? 'session' : 'default'
 
     // Resolve missing workspaceId / workspacePath / terminalId from the latest cached snapshot
     if (lastSnapshot && (!workspaceId || !terminalId)) {
@@ -1268,39 +1563,76 @@ export default async function activate(orca) {
         if (!workspaceId && matchBot.workspaceId) workspaceId = matchBot.workspaceId
         if (!workspacePath && matchBot.path) workspacePath = matchBot.path
         if (!botId && matchBot.botId) botId = matchBot.botId
-        if (!terminalId && matchBot.primaryTerminalId) terminalId = matchBot.primaryTerminalId
+        if (targetMode === 'session' && sessionId) {
+          const matchSess = (matchBot.sessions ?? []).find((s) => String(s.sessionId) === String(sessionId))
+          if (!terminalId && matchSess?.terminalId) terminalId = matchSess.terminalId
+        } else if (!terminalId && matchBot.primaryTerminalId) {
+          terminalId = matchBot.primaryTerminalId
+        }
       } else if (!workspaceId && workspacePath) {
         const matchWs = (lastSnapshot.workspaces ?? []).find((w) => w.path === workspacePath)
         if (matchWs) workspaceId = matchWs.workspaceId ?? matchWs.id ?? null
       }
     }
 
-    if (!botId && !workspaceId && !workspacePath && !terminalId) {
+    if (!botId && !workspaceId && !workspacePath && !terminalId && !sessionId) {
       return { ok: false, error: 'missing_target' }
     }
 
     let permissionDenied = false
-    if (terminalId) {
-      const termRes = await safeHostCall('terminal.focus', { terminalId })
-      if (!termRes?.__error && termRes?.focused !== false) {
-        return { ok: true, method: 'host_terminal_focus', terminalId }
+
+    if (targetMode === 'session') {
+      if (terminalId) {
+        const termRes = await safeHostCall('terminal.focus', { terminalId })
+        if (!termRes?.__error && termRes?.focused !== false) {
+          return { ok: true, method: 'host_terminal_focus', terminalId, sessionId }
+        }
+        if (String(termRes?.__error || '').includes('not_permitted')) {
+          permissionDenied = true
+        }
       }
-      if (String(termRes?.__error || '').includes('not_permitted')) {
-        permissionDenied = true
+      if (sessionId) {
+        for (const method of ['agent.focus', 'agent.focusOpenSession']) {
+          const focusRes = await safeHostCall(method, { sessionId })
+          if (!focusRes?.__error && focusRes?.focused !== false) {
+            return { ok: true, method: `host_${method.replace('.', '_')}`, sessionId }
+          }
+        }
+        const cliExact = await openBotSessionCli({ botId, sessionId, terminalId, targetMode: 'session' })
+        if (cliExact.ok) return cliExact
+      }
+      if (workspaceId) {
+        const hostRes = await safeHostCall('workspace.open', { workspaceId })
+        if (!hostRes?.__error) {
+          return { ok: true, method: 'host_workspace_open', workspaceId, sessionId }
+        }
+        if (String(hostRes?.__error || '').includes('not_permitted')) {
+          permissionDenied = true
+        }
+      }
+    } else {
+      // Default mode: jump directly to the Bot's default workspace / Home Chat
+      if (workspaceId) {
+        const hostRes = await safeHostCall('workspace.open', { workspaceId })
+        if (!hostRes?.__error) {
+          return { ok: true, method: 'host_workspace_open_default', workspaceId }
+        }
+        if (String(hostRes?.__error || '').includes('not_permitted')) {
+          permissionDenied = true
+        }
+      }
+      if (terminalId) {
+        const termRes = await safeHostCall('terminal.focus', { terminalId })
+        if (!termRes?.__error && termRes?.focused !== false) {
+          return { ok: true, method: 'host_terminal_focus', terminalId }
+        }
+        if (String(termRes?.__error || '').includes('not_permitted')) {
+          permissionDenied = true
+        }
       }
     }
 
-    if (workspaceId) {
-      const hostRes = await safeHostCall('workspace.open', { workspaceId })
-      if (!hostRes?.__error) {
-        return { ok: true, method: 'host_workspace_open', workspaceId }
-      }
-      if (String(hostRes?.__error || '').includes('not_permitted')) {
-        permissionDenied = true
-      }
-    }
-
-    const cliRes = await openBotSessionCli({ botId, workspaceId, workspacePath, terminalId })
+    const cliRes = await openBotSessionCli({ botId, workspaceId, workspacePath, terminalId, sessionId, targetMode })
     if (cliRes.ok) return cliRes
 
     if (permissionDenied) {
@@ -1319,6 +1651,7 @@ export default async function activate(orca) {
       ...(input?.topology && typeof input.topology === 'object' ? input.topology : {})
     }
     await writeJson(STORAGE_KEYS.TOPOLOGY, next)
+    invalidateCaches({ snapshot: true })
     return { ok: true, topology: next }
   })
 
@@ -1332,6 +1665,7 @@ export default async function activate(orca) {
     else delete pausedBots[botId]
     const next = { ...current, pausedBots }
     await writeJson(STORAGE_KEYS.TOPOLOGY, next)
+    invalidateCaches({ snapshot: true })
 
     const cliRes = await pauseOrResumeBot({
       botId,
