@@ -40,3 +40,6 @@ text.txt
 # Local Orca runtime & task artifacts
 .orca/
 .war-room/
+
+# Local SHA-256 backup after SHA-1 rewrite
+.git.sha256.bak/
