@@ -1,6 +1,6 @@
-# Orca War Room
+# war-room
 
-**Orca War Room** 是一个面向 [Orca](https://github.com/stablyai/orca) 桌面端的**零构建、零外部依赖**多 Bot 战情室插件（`trusted-worker`），提供多团队 Bot 实时可视化编排、任务因果依赖图（DAG）、文件化交接（File-First Handoff）省 Token 治理，以及多维度 Token 消耗与套餐额度恢复倒计时监控。
+**war-room** 是一个面向 [Orca](https://github.com/stablyai/orca) 桌面端的**零构建、零外部依赖**多 Bot 战情室插件（`trusted-worker`），提供多团队 Bot 实时可视化编排、任务因果依赖图（DAG）、文件化交接（File-First Handoff）省 Token 治理，以及多维度 Token 消耗与套餐额度恢复倒计时监控。
 
 ## 核心功能
 
