@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "war-room",
   "name": "Orca War Room",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Dynamic multi-bot war room: visual orchestration graph, human-in-the-loop controls, token-saving file-handoff playbooks, and multi-dimensional token usage telemetry.",
   "license": "MIT",
   "engines": {
@@ -13,11 +13,21 @@
   "execution": "trusted-worker",
   "main": "src/worker/index.mjs",
   "capabilities": [
-    { "kind": "workspace:read" },
-    { "kind": "workspace:write" },
-    { "kind": "agent:read" },
-    { "kind": "history:read" },
-    { "kind": "storage:own" }
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "storage:own"
+    }
   ],
   "contributes": {
     "panels": [
@@ -38,8 +48,12 @@
       }
     ],
     "events": [
-      { "on": "agent.status.changed" },
-      { "on": "workspace.created" }
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.created"
+      }
     ],
     "statusBarItems": [
       {
